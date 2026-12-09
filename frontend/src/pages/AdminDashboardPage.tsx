@@ -27,10 +27,12 @@ import {
   Hash,
   Radio,
   Play,
-  ShieldCheck
+  ShieldCheck,
+  Copy
 } from 'lucide-react';
 import { useBranding } from '../context/BrandingContext';
 import { clearUnlockedKey, purgeLegacyStorageKeys } from '../services/e2eeCrypto';
+import { copyToClipboard } from '../utils/clipboard';
 
 export const AdminDashboardPage: React.FC = () => {
   const { refreshBranding } = useBranding();
@@ -56,7 +58,7 @@ export const AdminDashboardPage: React.FC = () => {
   // OTA Firmware
   const [firmwareInfo, setFirmwareInfo] = useState<any>(null);
   const [firmwareFile, setFirmwareFile] = useState<File | null>(null);
-  const [firmwareVersionInput, setFirmwareVersionInput] = useState('1.3.0');
+  const [firmwareVersionInput, setFirmwareVersionInput] = useState('1.4.0');
   const [uploadingFw, setUploadingFw] = useState(false);
 
   // Backups
@@ -1637,7 +1639,7 @@ export const AdminDashboardPage: React.FC = () => {
                   <button onClick={() => setSelectedUserForPassword(null)} className="btn btn-secondary">
                     Cancel
                   </button>
-                  <button onClick={() => void handleResetPassword()} disabled={newPasswordInput.length < 6} className="btn btn-primary">
+                  <button onClick={() => void handleResetPassword()} disabled={newPasswordInput.length < 8} className="btn btn-primary">
                     Save New Password
                   </button>
                 </div>
@@ -1826,7 +1828,7 @@ export const AdminDashboardPage: React.FC = () => {
               <div>
                 <span style={{ color: 'var(--text-dim)', fontSize: '0.85rem' }}>Current Distributed Version:</span>
                 <div style={{ fontSize: '1.2rem', fontFamily: 'var(--font-mono)', color: 'var(--accent-amber)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  v{String(firmwareInfo?.version || '1.3.0').replace(/^v/i, '')}
+                  v{String(firmwareInfo?.version || '1.4.0').replace(/^v/i, '')}
                   {firmwareInfo?.isCustomOverride ? (
                     <span className="badge badge-amber" style={{ fontSize: '0.75rem', padding: '0.2rem 0.5rem' }}>
                       <Sparkles size={12} /> Custom Override Active
@@ -1853,6 +1855,40 @@ export const AdminDashboardPage: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {firmwareInfo?.otaSigningPublicKey && (
+              <div style={{ marginTop: '1rem', paddingTop: '0.9rem', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', marginBottom: '0.25rem' }}>
+                  ECDSA P-256 OTA Signing Public Key (Fingerprint:{' '}
+                  <code style={{ color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>
+                    {firmwareInfo.otaSigningKeyFingerprint || '—'}
+                  </code>
+                  ):
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <code
+                    style={{
+                      fontSize: '0.72rem',
+                      fontFamily: 'var(--font-mono)',
+                      color: '#cbd5e1',
+                      background: 'rgba(0,0,0,0.35)',
+                      padding: '0.3rem 0.5rem',
+                      borderRadius: '4px',
+                      wordBreak: 'break-all'
+                    }}
+                  >
+                    {firmwareInfo.otaSigningPublicKey}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyToClipboard(firmwareInfo.otaSigningPublicKey)}
+                  >
+                    <Copy size={13} /> Copy OTA Key
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleUploadFirmware} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', marginBottom: '1.5rem' }}>
@@ -1865,7 +1901,7 @@ export const AdminDashboardPage: React.FC = () => {
                   required
                   value={firmwareVersionInput}
                   onChange={(e) => setFirmwareVersionInput(e.target.value)}
-                  placeholder="e.g. 1.3.0-custom"
+                  placeholder="e.g. 1.4.0-custom"
                 />
               </div>
 
@@ -2108,7 +2144,7 @@ export const AdminDashboardPage: React.FC = () => {
               <div style={{ background: 'rgba(0,0,0,0.3)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
                 <span style={{ color: 'var(--text-dim)', fontSize: '0.8rem' }}>Installed Server Version:</span>
                 <div style={{ fontSize: '1.2rem', fontFamily: 'var(--font-mono)', fontWeight: 700, color: '#fff' }}>
-                  v{String(updateInfo?.currentVersion || '1.3.0').replace(/^v/i, '')}
+                  v{String(updateInfo?.currentVersion || '1.4.0').replace(/^v/i, '')}
                 </div>
               </div>
 

@@ -4,6 +4,9 @@
 #include <ESPAsyncWebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include "config.h"
 
 struct DeviceConfig {
@@ -11,10 +14,12 @@ struct DeviceConfig {
   String wifiPassword;
   String serverBaseUrl;
   String localCaPem;
+  String otaSigningPubKeyB64;
   String deviceId;
   String deviceToken;
   String wrappedVmKey;
   String hardwareProfile;
+  String callCodec = "auto";
   float bellFrequencyHz = DEFAULT_BELL_FREQ_HZ;
   bool hookFlashEnabled = true;
   bool isConfigured = false;
@@ -29,6 +34,7 @@ public:
   bool checkRuntimeFactoryResetHold();
 
   const DeviceConfig& getConfig() const { return m_config; }
+  DeviceConfig getConfigCopy() const;
   void saveConfig(
     const String& ssid,
     const String& pass,
@@ -40,13 +46,15 @@ public:
 
   void setDeviceToken(const String& token);
   void setWrappedVmKey(const String& wrappedVmKey);
-  void setLocalCaPem(const String& pem);
+  bool setLocalCaPem(const String& pem);
+  bool setOtaSigningPubKey(const String& pubKeyB64);
+  void setCallCodec(const String& codec);
   void setBellFrequencyHz(float freqHz);
   void setHookFlashEnabled(bool enabled);
   void setHardwareProfile(const String& profile);
 
   String buildEffectiveCaBundle() const;
-  bool fetchAndPinLocalCa(const String& serverBaseUrl);
+  static bool isValidX509Pem(const String& pem);
 
   const uint8_t* getDevicePrivateKey() const { return m_devPrivKey; }
   const uint8_t* getDevicePublicKey() const { return m_devPubKey; }
@@ -55,7 +63,8 @@ public:
   // Clears wifi_ssid, wifi_pass, server_url, dev_token, vm_wrap while preserving dev_id, dev_priv, dev_pub
   void clearCredentialsPreserveIdentity();
   void resetConfig();
-  bool isSetupActive() const { return m_isApMode; }
+  bool isSetupActive() const { return m_isApMode.load(std::memory_order_acquire); }
+  String getPortalApPassword() const;
 
   static String htmlEscape(const String& raw);
   static String normalizeServerUrl(String rawUrl, String& outError);
@@ -69,10 +78,11 @@ private:
 
   AsyncWebServer* m_server = nullptr;
   DNSServer* m_dnsServer = nullptr;
-  bool m_isApMode = false;
+  mutable SemaphoreHandle_t m_mutex = nullptr;
+  std::atomic<bool> m_isApMode{false};
 
-  bool m_restartScheduled = false;
-  uint32_t m_pendingRestartAt = 0;
+  std::atomic<bool> m_restartScheduled{false};
+  std::atomic<uint32_t> m_pendingRestartAt{0};
 
   bool m_bootHoldActive = false;
   uint32_t m_bootHoldStartMs = 0;

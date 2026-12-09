@@ -1,19 +1,67 @@
 #include "bell_ringer.h"
 #include "provisioning.h"
+#include <driver/gpio.h>
 
 BellRingerManager BellRinger;
 
 void BellRingerManager::setBridgeIdle() {
-  digitalWrite(PIN_BELL_RINGER, LOW);
-  digitalWrite(PIN_BELL_RINGER_IN2, LOW);
+  gpio_set_level((gpio_num_t)PIN_BELL_RINGER, 0);
+  gpio_set_level((gpio_num_t)PIN_BELL_RINGER_IN2, 0);
+}
+
+void BellRingerManager::onOscTimer(void* arg) {
+  auto* self = static_cast<BellRingerManager*>(arg);
+  if (!self ||
+      !self->m_isRinging.load(std::memory_order_acquire) ||
+      !self->m_bellStateOn.load(std::memory_order_acquire)) {
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER, 0);
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER_IN2, 0);
+    return;
+  }
+
+  bool nextState = !self->m_oscillatorState.load(std::memory_order_relaxed);
+  self->m_oscillatorState.store(nextState, std::memory_order_relaxed);
+
+  // Break-before-make pin ordering to prevent H-bridge shoot-through
+  if (nextState) {
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER_IN2, 0);
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER, 1);
+  } else {
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER, 0);
+    gpio_set_level((gpio_num_t)PIN_BELL_RINGER_IN2, 1);
+  }
+}
+
+void BellRingerManager::startOscillator() {
+  if (!m_oscTimer) return;
+  (void)esp_timer_stop(m_oscTimer);
+  m_oscillatorState.store(false, std::memory_order_relaxed);
+  if (esp_timer_start_periodic(m_oscTimer, m_halfPeriodUs) == ESP_OK) {
+    onOscTimer(this);
+  }
+}
+
+void BellRingerManager::stopOscillator() {
+  if (m_oscTimer) {
+    (void)esp_timer_stop(m_oscTimer);
+  }
+  setBridgeIdle();
 }
 
 void BellRingerManager::begin() {
   pinMode(PIN_BELL_RINGER, OUTPUT);
   pinMode(PIN_BELL_RINGER_IN2, OUTPUT);
   setBridgeIdle();
-  m_isRinging = false;
+  m_isRinging.store(false, std::memory_order_release);
   m_continuousMode = false;
+  m_bellStateOn.store(false, std::memory_order_release);
+  if (!m_oscTimer) {
+    esp_timer_create_args_t args = {};
+    args.callback = &BellRingerManager::onOscTimer;
+    args.arg = this;
+    args.name = "dt_bell";
+    esp_timer_create(&args, &m_oscTimer);
+  }
   setRingFrequency(Provisioning.getConfig().bellFrequencyHz);
 }
 
@@ -99,29 +147,27 @@ void BellRingerManager::parseCadence(const String& style, const String& customCa
 void BellRingerManager::startRing(const String& style, const String& customCadence) {
   parseCadence(style, customCadence);
   m_continuousMode = (style == "continuous");
-  m_isRinging = true;
   m_patternIndex = 0;
-  m_bellStateOn = true; // Even index = ON, Odd index = OFF
   m_lastPhaseTime = millis();
-  m_lastOscillatorTime = micros();
-  m_oscillatorState = false;
-  Serial.println("[Bell] Started H-bridge physical bell ringing sequence.");
+  m_bellStateOn.store(true, std::memory_order_release); // Even index = ON, Odd index = OFF
+  m_isRinging.store(true, std::memory_order_release);
+  startOscillator();
+  Serial.println("[Bell] Started H-bridge physical bell ringing sequence (esp_timer AC toggle).");
 }
 
 void BellRingerManager::startContinuousCalibration(float freqHz) {
   setRingFrequency(freqHz);
   m_continuousMode = true;
-  m_isRinging = true;
-  m_bellStateOn = true;
-  m_lastOscillatorTime = micros();
-  m_oscillatorState = false;
+  m_bellStateOn.store(true, std::memory_order_release);
+  m_isRinging.store(true, std::memory_order_release);
+  startOscillator();
 }
 
 void BellRingerManager::stopRing() {
-  m_isRinging = false;
+  m_isRinging.store(false, std::memory_order_release);
   m_continuousMode = false;
-  m_bellStateOn = false;
-  setBridgeIdle();
+  m_bellStateOn.store(false, std::memory_order_release);
+  stopOscillator();
   Serial.println("[Bell] Stopped bell ringing (H-bridge IN1/IN2 LOW).");
 }
 
@@ -129,12 +175,15 @@ void BellRingerManager::setRingFrequency(float freqHz) {
   if (freqHz >= 10.0f && freqHz <= 60.0f) {
     m_frequencyHz = freqHz;
     m_halfPeriodUs = (uint32_t)(1000000.0f / (freqHz * 2.0f));
+    if (m_isRinging.load(std::memory_order_acquire) && m_bellStateOn.load(std::memory_order_acquire)) {
+      startOscillator();
+    }
     Serial.printf("[Bell] Bell AC H-bridge frequency set to %.1f Hz (half-period: %u us)\n", m_frequencyHz, m_halfPeriodUs);
   }
 }
 
 void BellRingerManager::update() {
-  if (!m_isRinging) return;
+  if (!m_isRinging.load(std::memory_order_acquire)) return;
 
   if (!m_continuousMode) {
     uint32_t nowMs = millis();
@@ -143,39 +192,15 @@ void BellRingerManager::update() {
     // Wrap-safe cadence phase check
     if ((uint32_t)(nowMs - m_lastPhaseTime) >= currentPhaseDuration) {
       m_patternIndex = (m_patternIndex + 1) % m_totalSteps;
-      m_bellStateOn = ((m_patternIndex % 2) == 0);
+      bool nextOn = ((m_patternIndex % 2) == 0);
+      m_bellStateOn.store(nextOn, std::memory_order_release);
       m_lastPhaseTime = nowMs;
 
-      if (!m_bellStateOn) {
-        setBridgeIdle();
+      if (!nextOn) {
+        stopOscillator();
       } else {
-        m_lastOscillatorTime = micros();
+        startOscillator();
       }
     }
-  }
-
-  // Generate complementary H-bridge AC polarity reversals during ON phase
-  if (m_bellStateOn) {
-    uint32_t nowUs = micros();
-    uint32_t elapsedUs = (uint32_t)(nowUs - m_lastOscillatorTime);
-    if (elapsedUs >= m_halfPeriodUs) {
-      m_oscillatorState = !m_oscillatorState;
-      if (elapsedUs >= m_halfPeriodUs * 2U) {
-        m_lastOscillatorTime = nowUs;
-      } else {
-        m_lastOscillatorTime += m_halfPeriodUs;
-      }
-
-      // Break-before-make pin ordering to prevent bridge shoot-through
-      if (m_oscillatorState) {
-        digitalWrite(PIN_BELL_RINGER_IN2, LOW);
-        digitalWrite(PIN_BELL_RINGER, HIGH);
-      } else {
-        digitalWrite(PIN_BELL_RINGER, LOW);
-        digitalWrite(PIN_BELL_RINGER_IN2, HIGH);
-      }
-    }
-  } else {
-    setBridgeIdle();
   }
 }

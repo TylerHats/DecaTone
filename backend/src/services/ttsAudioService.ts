@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import https from 'https';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 import * as tar from 'tar';
 import { KOKORO_DIR, PIPER_DIR, TTS_VOICES_DIR, ensureDirectories } from '../config/paths';
@@ -509,9 +510,14 @@ export class TtsAudioService {
 
     const arch = os.arch();
     let archiveName = '';
-    if (arch === 'x64') archiveName = 'piper_linux_x86_64.tar.gz';
-    else if (arch === 'arm64') archiveName = 'piper_linux_aarch64.tar.gz';
-    else return null;
+    let expectedHash = '';
+    if (arch === 'x64') {
+      archiveName = 'piper_linux_x86_64.tar.gz';
+      expectedHash = (process.env.PIPER_SHA256_X64 || 'a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992').trim().toLowerCase();
+    } else if (arch === 'arm64') {
+      archiveName = 'piper_linux_aarch64.tar.gz';
+      expectedHash = (process.env.PIPER_SHA256_ARM64 || 'fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb').trim().toLowerCase();
+    } else return null;
 
     ensureDirectories();
     const tarballUrl = `https://github.com/rhasspy/piper/releases/download/2023.11.14-2/${archiveName}`;
@@ -519,6 +525,16 @@ export class TtsAudioService {
 
     try {
       await downloadHttpsFile(tarballUrl, tempTar, 5, onProgress);
+      const actualHash = await new Promise<string>((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const rs = fs.createReadStream(tempTar);
+        rs.on('data', (chunk) => hash.update(chunk));
+        rs.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+        rs.on('error', reject);
+      });
+      if (!expectedHash || actualHash !== expectedHash) {
+        throw new Error(`Piper binary checksum mismatch (expected ${expectedHash}, got ${actualHash})`);
+      }
       await tar.x({
         file: tempTar,
         cwd: PIPER_DIR,
@@ -980,12 +996,20 @@ export class TtsAudioService {
    * Synthesizes spoken audio locally as 16kHz 16-bit Mono Linear PCM:
    * Supports Kokoro Neural ONNX (if selected & cached), Piper Neural ONNX, eSpeak-NG, and Procedural Klatt fallback.
    */
+  public static sanitizeTtsText(rawText: string, maxLen = 1000): string {
+    return String(rawText || '')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
+  }
+
   public static async synthesizeSpeech(
     text: string,
     overrideVoiceId?: string,
     options?: { cache?: boolean; overrideEngine?: TtsEngineType }
   ): Promise<Buffer> {
-    const cleanText = text.trim();
+    const cleanText = this.sanitizeTtsText(text, 1000);
     if (!cleanText) return Buffer.alloc(0);
 
     const cfg = await this.getPreferredConfig();
@@ -1121,6 +1145,7 @@ export class TtsAudioService {
         resolve(resampled);
       });
 
+      proc.stdin.on('error', () => {});
       proc.stdin.write(text + '\n');
       proc.stdin.end();
     });
@@ -1128,7 +1153,10 @@ export class TtsAudioService {
 
   private static synthesizeWithEspeak(espeakBin: string, voiceCode: string, text: string): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-      const proc = spawn(espeakBin, ['--stdout', '-v', voiceCode, '-s', '155', text]);
+      const safeText = this.sanitizeTtsText(text, 1000);
+      if (!safeText) return resolve(Buffer.alloc(0));
+
+      const proc = spawn(espeakBin, ['--stdout', '-v', voiceCode, '-s', '155', '--stdin']);
       const chunks: Buffer[] = [];
 
       const killTimer = setTimeout(() => {
@@ -1155,10 +1183,17 @@ export class TtsAudioService {
           reject(err);
         }
       });
+
+      proc.stdin.on('error', () => {});
+      proc.stdin.write(safeText + '\n');
+      proc.stdin.end();
     });
   }
 
   public static synthesizeProceduralSpeech(text: string): Buffer {
+    const safeText = this.sanitizeTtsText(text, 1000);
+    if (!safeText) return Buffer.alloc(0);
+
     const digitWords: Record<string, string> = {
       '0': 'zero',
       '1': 'one',
@@ -1172,7 +1207,7 @@ export class TtsAudioService {
       '9': 'nine'
     };
 
-    const expanded = text
+    const expanded = safeText
       .replace(/\d/g, (d) => ` ${digitWords[d] || d} `)
       .toLowerCase()
       .replace(/[^a-z\s:,\.\-!]/g, ' ');

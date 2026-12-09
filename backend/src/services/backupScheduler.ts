@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import * as tar from 'tar';
-import { BACKUPS_DIR, BRANDING_DIR, UPLOADS_DIR, ensureDirectories } from '../config/paths';
+import { BACKUPS_DIR, BRANDING_DIR, DATA_DIR, TLS_DIR, UPLOADS_DIR, ensureDirectories } from '../config/paths';
 import { DB_PATH, queryOne, execute } from '../db/connection';
 
 export function isSafeTarEntry(entryPath: string, entry: any): boolean {
@@ -88,7 +88,7 @@ export async function createBackupArchiveInternal(): Promise<{ filename: string;
       JSON.stringify(
         {
           created_at: new Date().toISOString(),
-          version: installedVerRow?.value || '1.3.0',
+          version: installedVerRow?.value || '1.4.0',
           type: 'full_compressed_wal_snapshot'
         },
         null,
@@ -96,21 +96,34 @@ export async function createBackupArchiveInternal(): Promise<{ filename: string;
       )
     );
 
-    // 3. Copy custom branding
+    // 3. Copy custom branding asynchronously so live VoIP calls don't stall
     const stagedBranding = path.join(stageDir, 'branding');
-    fs.mkdirSync(stagedBranding, { recursive: true });
+    await fs.promises.mkdir(stagedBranding, { recursive: true });
     if (fs.existsSync(BRANDING_DIR)) {
-      fs.cpSync(BRANDING_DIR, stagedBranding, { recursive: true, dereference: false });
+      await fs.promises.cp(BRANDING_DIR, stagedBranding, { recursive: true, dereference: false });
     }
 
-    // 4. Copy uploads directory (greetings and sealed .enc voicemails)
+    // 4. Copy uploads directory (greetings and sealed .enc voicemails) asynchronously
     const stagedUploads = path.join(stageDir, 'uploads');
-    fs.mkdirSync(stagedUploads, { recursive: true });
+    await fs.promises.mkdir(stagedUploads, { recursive: true });
     if (fs.existsSync(UPLOADS_DIR)) {
-      fs.cpSync(UPLOADS_DIR, stagedUploads, { recursive: true, dereference: false });
+      await fs.promises.cp(UPLOADS_DIR, stagedUploads, { recursive: true, dereference: false });
     }
 
-    // 5. Compress stage directory safely via node-tar (no shell exec)
+    // 5. Copy TLS keys/certs & OTA signing key so restored hosts preserve ESP32 CA & OTA trust
+    if (fs.existsSync(TLS_DIR)) {
+      const stagedTls = path.join(stageDir, 'tls');
+      await fs.promises.mkdir(stagedTls, { recursive: true });
+      await fs.promises.cp(TLS_DIR, stagedTls, { recursive: true, dereference: false });
+    }
+    const otaKeyPath = path.join(DATA_DIR, 'ota-signing-key.pem');
+    if (fs.existsSync(otaKeyPath)) {
+      const stagedFwDir = path.join(stageDir, 'firmware');
+      await fs.promises.mkdir(stagedFwDir, { recursive: true });
+      await fs.promises.copyFile(otaKeyPath, path.join(stagedFwDir, 'ota-signing-key.pem'));
+    }
+
+    // 6. Compress stage directory safely via node-tar (no shell exec)
     const entries = fs.readdirSync(stageDir);
     await tar.c(
       {

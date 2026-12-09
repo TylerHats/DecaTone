@@ -39,6 +39,7 @@ export const VoicemailPage: React.FC = () => {
   const [decryptingIds, setDecryptingIds] = useState<Record<number, boolean>>({});
   const [decryptErrors, setDecryptErrors] = useState<Record<number, string>>({});
   const objectUrlsRef = useRef<Map<number, string>>(new Map());
+  const isMountedRef = useRef(true);
 
   const revokeAllUrls = useCallback(() => {
     objectUrlsRef.current.forEach((url) => {
@@ -48,7 +49,9 @@ export const VoicemailPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       revokeAllUrls();
     };
   }, [revokeAllUrls]);
@@ -88,7 +91,7 @@ export const VoicemailPage: React.FC = () => {
           setVoicemails((prev) => prev.map((v) => (v.id === id ? { ...v, is_read: 1 } : v)));
           await refreshUser();
         }
-      } catch {}
+      } catch { }
     },
     [user?.id, refreshUser]
   );
@@ -106,12 +109,28 @@ export const VoicemailPage: React.FC = () => {
       });
 
       try {
-        const res = await fetch(`/api/voicemail/${vm.id}/encrypted`, { credentials: 'include' });
+        const res = await fetch(`/api/voicemail/${vm.id}/encrypted`, {
+          credentials: 'include',
+          headers: { Accept: 'application/octet-stream' }
+        });
         let wavBlob: Blob;
 
         if (res.ok) {
           const contentType = res.headers.get('content-type') || '';
-          if (contentType.includes('audio/')) {
+          const hdrEphPub = res.headers.get('x-voicemail-ephemeral-key') || res.headers.get('x-voicemail-ephemeral-pubkey') || '';
+          const hdrIv = res.headers.get('x-voicemail-iv') || '';
+          const hdrTag = res.headers.get('x-voicemail-tag') || '';
+
+          if (contentType.includes('application/octet-stream') && hdrEphPub && hdrIv) {
+            const cipherAb = await res.arrayBuffer();
+            const wavBuffer = await decryptVoicemailPayload({
+              ephemeralPublicKey: hdrEphPub,
+              iv: hdrIv,
+              tag: hdrTag || undefined,
+              ciphertextBytes: cipherAb
+            });
+            wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+          } else if (contentType.includes('audio/')) {
             wavBlob = await res.blob();
           } else {
             const payload = await res.json();
@@ -148,23 +167,31 @@ export const VoicemailPage: React.FC = () => {
           throw new Error(errData.error || 'Failed to load encrypted voicemail');
         }
 
+        const blobUrl = URL.createObjectURL(wavBlob);
+        if (!isMountedRef.current) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
         const prevUrl = objectUrlsRef.current.get(vm.id);
         if (prevUrl) {
           URL.revokeObjectURL(prevUrl);
         }
-        const blobUrl = URL.createObjectURL(wavBlob);
         objectUrlsRef.current.set(vm.id, blobUrl);
         if (shouldAutoPlay) {
           setAutoPlayIds((prev) => ({ ...prev, [vm.id]: true }));
         }
         setAudioBlobUrls((prev) => ({ ...prev, [vm.id]: blobUrl }));
       } catch (err: any) {
-        setDecryptErrors((prev) => ({
-          ...prev,
-          [vm.id]: err?.message || 'Unable to decrypt voicemail with current key'
-        }));
+        if (isMountedRef.current) {
+          setDecryptErrors((prev) => ({
+            ...prev,
+            [vm.id]: err?.message || 'Unable to decrypt voicemail with current key'
+          }));
+        }
       } finally {
-        setDecryptingIds((prev) => ({ ...prev, [vm.id]: false }));
+        if (isMountedRef.current) {
+          setDecryptingIds((prev) => ({ ...prev, [vm.id]: false }));
+        }
       }
     },
     [user?.id]
@@ -208,7 +235,7 @@ export const VoicemailPage: React.FC = () => {
         setVoicemails((prev) => prev.filter((v) => v.id !== id));
         await refreshUser();
       }
-    } catch {}
+    } catch { }
   };
 
   return (

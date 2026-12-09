@@ -273,6 +273,7 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
       });
       setGeneratedRecoveryKey(recoveryKey);
     } catch (err: any) {
+      clearUnlockedKey();
       setError(err?.message || 'Setup failed');
     } finally {
       setSubmitting(false);

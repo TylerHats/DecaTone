@@ -5,6 +5,7 @@ import path from 'path';
 import { execute, query, queryOne } from '../db/connection';
 import { GREETINGS_DIR, VOICEMAILS_DIR, ensureDirectories } from '../config/paths';
 import { getSafePublicBaseUrl } from '../config/secrets';
+import { SAFETY_WORDS, computePublicKeyFingerprint, formatSafetyWordsFromIndices, verifyEcdsaP256Signature } from '../config/safetyWords';
 import { isValidP256UncompressedPublicKey, authenticateWebSocketRequest, AuthenticatedUser } from '../middleware/authMiddleware';
 import { serviceLinesService } from './serviceLinesService';
 import { homeAssistantMqttService } from './homeAssistantMqttService';
@@ -12,6 +13,10 @@ import { TtsAudioService } from './ttsAudioService';
 import { VoicemailCryptoService } from './voicemailCryptoService';
 import { EmailService } from './emailService';
 import { acousticCalibrationService } from './acousticCalibrationService';
+import { getEffectiveFirmwareSignature } from './firmwareCache';
+import { isReservedNumberOrPrefix, resolveUserByDialedNumber } from './phoneAllocationService';
+
+export const DEVICE_ID_REGEX = /^[A-Za-z0-9._-]{3,64}$/;
 
 export function hashDeviceToken(token: string): string {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
@@ -38,12 +43,15 @@ export interface PhoneSocketClient {
   deviceId: string;
   userId?: number;
   phoneNumber?: string;
+  areaCode?: string | null;
   ipAddress: string;
   lastHeartbeat: number;
   lastDbWriteAt: number;
   isWebSoftphone?: boolean;
   isMonitorOnly?: boolean;
   hookState?: 'on_hook' | 'off_hook';
+  supportedCodecs?: string[];
+  preferredCodec?: 'auto' | 'pcm16' | 'ima_adpcm' | 'opus';
   telemetry?: {
     rssi?: number;
     freeHeap?: number;
@@ -93,7 +101,9 @@ export interface ActiveCall {
   mutedDevices?: Set<string>;
   parkedByUserId?: number;
   parkedByDeviceId?: string;
+  parkTimeoutTimer?: NodeJS.Timeout;
   ringingDevices?: Set<string>;
+  negotiatedCodec?: 'pcm16' | 'ima_adpcm' | 'opus';
 }
 
 interface WaitingCall {
@@ -125,11 +135,15 @@ interface VmInboxSessionState {
   activeVmId?: number;
   wakeFn?: () => void;
   playbackDoneVmId?: number;
+  ackVmId?: number;
+  ackSeq?: number;
+  ackWakeFn?: () => void;
 }
 
 const MAX_VOICEMAIL_PCM_BYTES = 300 * 32000; // 9.6 MB max (5 minutes @ 16kHz 16-bit mono)
 const EMERGENCY_NUMBERS = new Set(['911', '112', '999', '000', '9911']);
 const PAIRING_WORDS = ['TONE', 'BELL', 'RING', 'DIAL', 'ECHO', 'WIRE', 'POST', 'HOOK', 'ROTR', 'DESK', 'CALL', 'PULSE', 'LINE', 'SWCH'];
+const SAFETY_WORDS_BY_LOWER = new Map<string, string>(SAFETY_WORDS.map(w => [w.toLowerCase(), w]));
 
 export class PhoneSwitchService {
   private phoneClients: Map<string, PhoneSocketClient> = new Map();
@@ -149,13 +163,88 @@ export class PhoneSwitchService {
   private activeVmInboxSessions: Map<string, VmInboxSessionState> = new Map();
   private recentDndAttempts: Map<string, number> = new Map();
   private offHookInactivityTimers: Map<string, { stage1Timer?: NodeJS.Timeout; stage2Timer?: NodeJS.Timeout }> = new Map();
+  private unpairedRegistrationTracker: Map<string, { count: number; resetAt: number }> = new Map();
+  private readonly MAX_UNPAIRED_ENROLLMENTS_PER_IP_HOUR = 30;
+  private trustProxyGetter: () => boolean = () => false;
+  private cachedTimezone: string | null = null;
 
   constructor() {
     const cleanupTimer = setInterval(() => this.cleanupStaleDevices(), 30000);
     if (typeof cleanupTimer.unref === 'function') {
       cleanupTimer.unref();
     }
+    this.reloadTimezoneCache().catch(() => {});
     console.log('☎️  DecaTone Phone Switchboard Service Initialized on /ws/phone');
+  }
+
+  public setTrustProxyGetter(getter: () => boolean): void {
+    this.trustProxyGetter = getter;
+  }
+
+  public async reloadTimezoneCache(): Promise<void> {
+    try {
+      const row = await queryOne<{ value: string }>(
+        "SELECT value FROM system_settings WHERE key = 'system_timezone'"
+      );
+      this.cachedTimezone = row?.value?.trim() || null;
+    } catch {
+      this.cachedTimezone = null;
+    }
+  }
+
+  private replacePhoneClient(deviceId: string, client: PhoneSocketClient): void {
+    const existing = this.phoneClients.get(deviceId);
+    if (existing && existing.ws !== client.ws) {
+      try {
+        existing.ws.close(1000, 'Superseded by newer connection');
+      } catch {}
+    }
+    this.phoneClients.set(deviceId, client);
+  }
+
+  public async disconnectDevice(deviceId: string, reason = 'Device disconnected', closeCode = 1008): Promise<void> {
+    if (!deviceId) return;
+    await this.handleCallHangup(deviceId).catch(() => {});
+    await this.cleanupDisconnectedDevice(deviceId).catch(() => {});
+    const client = this.phoneClients.get(deviceId);
+    if (client) {
+      this.phoneClients.delete(deviceId);
+      try {
+        client.ws.close(closeCode, reason);
+      } catch {}
+      this.unregisterWebClient(client.ws);
+    }
+  }
+
+  public async disconnectAllForUser(userId: number, reason = 'Session revoked'): Promise<void> {
+    await this.hangupAllForUser(userId).catch(() => {});
+    for (const [devId, cl] of Array.from(this.phoneClients.entries())) {
+      if (cl.userId === userId) {
+        this.phoneClients.delete(devId);
+        await this.cleanupDisconnectedDevice(devId).catch(() => {});
+        try {
+          cl.ws.close(1008, reason);
+        } catch {}
+        this.unregisterWebClient(cl.ws);
+      }
+    }
+    const webSockets = this.userWebClients.get(userId);
+    if (webSockets) {
+      for (const sock of Array.from(webSockets)) {
+        try {
+          sock.close(1008, reason);
+        } catch {}
+        this.unregisterWebClient(sock);
+      }
+    }
+  }
+
+  public updateClientPhoneNumber(userId: number, phoneNumber: string): void {
+    for (const [, cl] of this.phoneClients.entries()) {
+      if (cl.userId === userId) {
+        cl.phoneNumber = phoneNumber;
+      }
+    }
   }
 
   public getActiveCallCount(): number {
@@ -210,13 +299,8 @@ export class PhoneSwitchService {
     this.recentDndAttempts.clear();
 
     for (const [devId, client] of Array.from(this.phoneClients.entries())) {
-      if (client.isWebSoftphone) {
-        try { client.ws.close(1000, 'System wiped'); } catch {}
-        this.phoneClients.delete(devId);
-      } else {
-        client.userId = undefined;
-        client.phoneNumber = undefined;
-      }
+      try { client.ws.close(1000, 'System reset'); } catch {}
+      this.phoneClients.delete(devId);
     }
   }
 
@@ -358,15 +442,16 @@ export class PhoneSwitchService {
     this.adminWebClients.delete(ws);
   }
 
-  public sendToUserWeb(userId: number | undefined | null, payload: any, alsoNotifyAdmins = false) {
+  public sendToUserWeb(userId: number | undefined | null, payload: any, alsoNotifyAdmins = false, excludeDeviceId?: string) {
     const jsonStr = JSON.stringify(payload);
     const sentSockets = new Set<WebSocket>();
+    const excludedWs = excludeDeviceId ? this.phoneClients.get(excludeDeviceId)?.ws : undefined;
 
     if (userId) {
       const userSockets = this.userWebClients.get(userId);
       if (userSockets) {
         for (const ws of userSockets) {
-          if (ws.readyState === WebSocket.OPEN && !sentSockets.has(ws)) {
+          if (ws.readyState === WebSocket.OPEN && ws !== excludedWs && !sentSockets.has(ws)) {
             ws.send(jsonStr);
             sentSockets.add(ws);
           }
@@ -376,7 +461,7 @@ export class PhoneSwitchService {
 
     if (alsoNotifyAdmins) {
       for (const ws of this.adminWebClients) {
-        if (ws.readyState === WebSocket.OPEN && !sentSockets.has(ws)) {
+        if (ws.readyState === WebSocket.OPEN && ws !== excludedWs && !sentSockets.has(ws)) {
           ws.send(jsonStr);
           sentSockets.add(ws);
         }
@@ -401,6 +486,56 @@ export class PhoneSwitchService {
   /**
    * Computes the end timestamp of the currently active DND schedule window (or null if outside window).
    */
+  private getLocalizedTimeComponents(now: Date): { isoDay: string; minutesOfDay: number; prevIsoDay: string } {
+    const fallback = () => {
+      const day = now.getDay() === 0 ? 7 : now.getDay();
+      const prev = day === 1 ? 7 : day - 1;
+      return {
+        isoDay: String(day),
+        minutesOfDay: now.getHours() * 60 + now.getMinutes(),
+        prevIsoDay: String(prev)
+      };
+    };
+
+    const tz = this.cachedTimezone;
+    if (!tz) return fallback();
+
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23'
+      }).formatToParts(now);
+      const map: Record<string, string> = {};
+      for (const p of parts) {
+        if (p.type !== 'literal') map[p.type] = p.value;
+      }
+      const weekdayMap: Record<string, number> = {
+        Mon: 1,
+        Tue: 2,
+        Wed: 3,
+        Thu: 4,
+        Fri: 5,
+        Sat: 6,
+        Sun: 7
+      };
+      const day = weekdayMap[map.weekday];
+      const h = parseInt(map.hour, 10);
+      const m = parseInt(map.minute, 10);
+      if (!day || isNaN(h) || isNaN(m)) return fallback();
+      const prev = day === 1 ? 7 : day - 1;
+      return {
+        isoDay: String(day),
+        minutesOfDay: (h % 24) * 60 + m,
+        prevIsoDay: String(prev)
+      };
+    } catch {
+      return fallback();
+    }
+  }
+
   public computeActiveDndWindowEnd(user: any, now = new Date()): Date | null {
     if (!user || user.dnd_schedule_enabled !== 1 || !user.dnd_schedule_start || !user.dnd_schedule_end) {
       return null;
@@ -415,36 +550,24 @@ export class PhoneSwitchService {
     const [endH, endM] = String(user.dnd_schedule_end).split(':').map(Number);
     if (isNaN(startH) || isNaN(startM) || isNaN(endH) || isNaN(endM)) return null;
 
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const { isoDay: todayIso, minutesOfDay: currentMinutes, prevIsoDay } = this.getLocalizedTimeComponents(now);
     const startMinutes = startH * 60 + startM;
     const endMinutes = endH * 60 + endM;
 
-    const isoDay = (d: Date) => (d.getDay() === 0 ? 7 : d.getDay()).toString();
-
     if (startMinutes < endMinutes) {
       // Same-day window (e.g. 09:00 to 17:00)
-      if (days.includes(isoDay(now)) && currentMinutes >= startMinutes && currentMinutes < endMinutes) {
-        const end = new Date(now);
-        end.setHours(endH, endM, 0, 0);
-        return end;
+      if (days.includes(todayIso) && currentMinutes >= startMinutes && currentMinutes < endMinutes) {
+        return new Date(now.getTime() + (endMinutes - currentMinutes) * 60 * 1000);
       }
       return null;
     } else {
       // Overnight window (e.g. 22:00 to 08:00)
-      if (currentMinutes >= startMinutes && days.includes(isoDay(now))) {
-        const end = new Date(now);
-        end.setDate(end.getDate() + 1);
-        end.setHours(endH, endM, 0, 0);
-        return end;
+      if (currentMinutes >= startMinutes && days.includes(todayIso)) {
+        const minsLeft = 1440 - currentMinutes + endMinutes;
+        return new Date(now.getTime() + minsLeft * 60 * 1000);
       }
-      if (currentMinutes < endMinutes) {
-        const yesterday = new Date(now);
-        yesterday.setDate(yesterday.getDate() - 1);
-        if (days.includes(isoDay(yesterday))) {
-          const end = new Date(now);
-          end.setHours(endH, endM, 0, 0);
-          return end;
-        }
+      if (currentMinutes < endMinutes && days.includes(prevIsoDay)) {
+        return new Date(now.getTime() + (endMinutes - currentMinutes) * 60 * 1000);
       }
       return null;
     }
@@ -482,7 +605,8 @@ export class PhoneSwitchService {
     msg: any,
     wsAuthUser: AuthenticatedUser | null,
     getRegisteredDeviceId: () => string | null,
-    setRegisteredDeviceId: (id: string) => void
+    setRegisteredDeviceId: (id: string) => void,
+    wsChallengeNonce?: string
   ) {
     const { type } = msg;
 
@@ -496,11 +620,11 @@ export class PhoneSwitchService {
 
       const userId = wsAuthUser.id;
       const user = await queryOne<any>(
-        'SELECT id, username, display_name, phone_number FROM users WHERE id = ?',
+        'SELECT id, username, display_name, phone_number, area_code, is_disabled FROM users WHERE id = ?',
         [userId]
       );
-      if (!user) {
-        ws.send(JSON.stringify({ type: 'auth_error', error: 'User account not found' }));
+      if (!user || user.is_disabled) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: 'User account not found or disabled' }));
         ws.close(1008, 'Unauthorized');
         return;
       }
@@ -525,20 +649,33 @@ export class PhoneSwitchService {
       setRegisteredDeviceId(webDeviceId);
       this.registerWebClient(ws, wsAuthUser);
 
+      const ALLOWED_CODECS = new Set(['pcm16', 'ima_adpcm', 'opus']);
+      const supportedCodecs = Array.isArray(msg.supportedCodecs)
+        ? msg.supportedCodecs.map((c: unknown) => String(c)).filter((c: string) => ALLOWED_CODECS.has(c))
+        : ['pcm16'];
+      if (supportedCodecs.length === 0) supportedCodecs.push('pcm16');
+      const preferredCodec: 'auto' | 'pcm16' | 'ima_adpcm' | 'opus' =
+        msg.preferredCodec && ['auto', 'pcm16', 'ima_adpcm', 'opus'].includes(String(msg.preferredCodec))
+          ? msg.preferredCodec
+          : 'auto';
+
       const client: PhoneSocketClient = {
         ws,
         deviceId: webDeviceId,
         userId: user.id,
         phoneNumber: user.phone_number,
+        areaCode: user.area_code || null,
         ipAddress: ip,
         lastHeartbeat: Date.now(),
         lastDbWriteAt: Date.now(),
         isWebSoftphone: true,
         isMonitorOnly,
-        hookState: 'on_hook'
+        hookState: 'on_hook',
+        supportedCodecs,
+        preferredCodec
       };
 
-      this.phoneClients.set(webDeviceId, client);
+      this.replacePhoneClient(webDeviceId, client);
 
       ws.send(
         JSON.stringify({
@@ -547,7 +684,8 @@ export class PhoneSwitchService {
           deviceId: webDeviceId,
           monitorOnly: isMonitorOnly,
           userId: user.id,
-          phoneNumber: user.phone_number
+          phoneNumber: user.phone_number,
+          preferredCodec
         })
       );
       return;
@@ -558,7 +696,7 @@ export class PhoneSwitchService {
 
     if (type === 'factory_reset') {
       const targetId = registeredId || (typeof msg.deviceId === 'string' ? msg.deviceId.trim().toUpperCase() : '');
-      if (!targetId || isWebDeviceId(targetId)) return;
+      if (!targetId || isWebDeviceId(targetId) || !DEVICE_ID_REGEX.test(targetId)) return;
       const existingPhone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [targetId]);
       if (existingPhone?.device_token_hash) {
         if (!verifyDeviceToken(msg.deviceToken, existingPhone.device_token_hash)) {
@@ -578,12 +716,17 @@ export class PhoneSwitchService {
         [targetId]
       );
       await execute('DELETE FROM pending_device_enrollments WHERE device_id = ?', [targetId]);
+      await this.disconnectDevice(targetId, 'Factory reset', 1000);
       return;
     }
 
     if (type === 'register' || type === 'handshake') {
       const hardwareDeviceId = typeof msg.deviceId === 'string' ? msg.deviceId.trim().toUpperCase() : '';
-      if (!hardwareDeviceId || isWebDeviceId(hardwareDeviceId)) return;
+      if (!hardwareDeviceId || isWebDeviceId(hardwareDeviceId) || !DEVICE_ID_REGEX.test(hardwareDeviceId)) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: 'Invalid deviceId format' }));
+        ws.close(1008, 'Invalid deviceId');
+        return;
+      }
 
       const {
         mac,
@@ -628,6 +771,40 @@ export class PhoneSwitchService {
 
       const cleanPubKey = isValidP256UncompressedPublicKey(devicePublicKey) ? String(devicePublicKey).trim() : null;
 
+      // Security gate for unpaired devices with an existing pinned identity key:
+      // Always verify ECDSA-P256 Proof-of-Possession against per-socket server challenge nonce!
+      if (phone && !phone.user_id && phone.device_public_key) {
+        if (cleanPubKey && cleanPubKey !== phone.device_public_key) {
+          ws.send(JSON.stringify({ type: 'auth_error', error: 'Device public key mismatch; perform factory reset to reprovision' }));
+          ws.close(1008, 'Identity key mismatch');
+          return;
+        }
+        const effectiveChallenge = wsChallengeNonce || String(msg.registerNonce || '');
+        if (wsChallengeNonce && typeof msg.registerSignature !== 'string') {
+          ws.send(JSON.stringify({ type: 'register_challenge', nonce: wsChallengeNonce, deviceId: hardwareDeviceId }));
+          return;
+        }
+        const nonceValid = wsChallengeNonce
+          ? (!msg.registerNonce || String(msg.registerNonce) === wsChallengeNonce)
+          : Boolean(effectiveChallenge);
+        const proofChallenge = Buffer.from(`register:${hardwareDeviceId}:${effectiveChallenge}`, 'utf8');
+        const sigOk =
+          nonceValid &&
+          typeof msg.registerSignature === 'string' &&
+          verifyEcdsaP256Signature(proofChallenge, phone.device_public_key, msg.registerSignature);
+        if (!sigOk) {
+          ws.send(JSON.stringify({ type: 'auth_error', error: 'Invalid hardware proof-of-possession signature for this deviceId' }));
+          ws.close(1008, 'Hardware proof-of-possession required');
+          return;
+        }
+      }
+
+      if (!phone && !this.allowUnpairedRegistrationIp(ip)) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: 'Too many unpaired device registrations from this IP' }));
+        ws.close(1008, 'Rate limit exceeded');
+        return;
+      }
+
       setRegisteredDeviceId(hardwareDeviceId);
       const deviceId = hardwareDeviceId;
 
@@ -647,7 +824,7 @@ export class PhoneSwitchService {
               deviceId,
               mac || '',
               ip,
-              firmwareVersion || '1.3.0',
+              firmwareVersion || '1.4.0',
               rssi ?? -52,
               hardwareProfile || 'western_electric_500',
               bellFrequencyHz || 20.0,
@@ -660,6 +837,7 @@ export class PhoneSwitchService {
           );
           phone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [deviceId]);
         } else {
+          const canUpdatePubKey = Boolean(phone.user_id && cleanPubKey);
           await execute(
             `UPDATE phones SET
                is_online = 1,
@@ -676,11 +854,11 @@ export class PhoneSwitchService {
              WHERE device_id = ?`,
             [
               ip,
-              firmwareVersion || phone.firmware_version || '1.3.0',
+              firmwareVersion || phone.firmware_version || '1.4.0',
               rssi ?? phone.rssi ?? -52,
               hardwareProfile || phone.hardware_profile || 'western_electric_500',
               bellFrequencyHz || phone.bell_frequency_hz || 20.0,
-              cleanPubKey,
+              canUpdatePubKey ? cleanPubKey : null,
               cleanHeap,
               cleanPsram,
               cleanNoise,
@@ -693,7 +871,7 @@ export class PhoneSwitchService {
         let user: any = null;
         if (phone.user_id) {
           user = await queryOne<any>(
-            `SELECT id, username, display_name, phone_number, call_privacy,
+            `SELECT id, username, display_name, phone_number, area_code, call_privacy,
                     dnd_manual_state, dnd_schedule_enabled, dnd_schedule_start, dnd_schedule_end,
                     dnd_schedule_days, dnd_override_period, dnd_override_until, dnd_repeated_call_breakthrough
              FROM users WHERE id = ?`,
@@ -706,7 +884,7 @@ export class PhoneSwitchService {
         let fullPairingCode = '---';
 
         if (!phone.user_id) {
-          const enrollment = await this.getOrCreatePendingEnrollment(deviceId, ip);
+          const enrollment = await this.getOrCreatePendingEnrollment(deviceId, ip, phone.device_public_key || cleanPubKey);
           pairingWord = enrollment.word;
           pairingCode = enrollment.numeric;
           fullPairingCode = enrollment.fullCode;
@@ -721,16 +899,28 @@ export class PhoneSwitchService {
           );
         }
 
+        const ALLOWED_CODECS = new Set(['pcm16', 'ima_adpcm', 'opus']);
+        const supportedCodecs = Array.isArray(msg.supportedCodecs)
+          ? msg.supportedCodecs.map((c: unknown) => String(c)).filter((c: string) => ALLOWED_CODECS.has(c))
+          : ['pcm16'];
+        if (supportedCodecs.length === 0) supportedCodecs.push('pcm16');
+        const dbCodec = phone.call_codec && ['auto', 'pcm16', 'ima_adpcm', 'opus'].includes(String(phone.call_codec))
+          ? phone.call_codec
+          : 'auto';
+
         const now = Date.now();
         const client: PhoneSocketClient = {
           ws,
           deviceId,
           userId: user?.id,
           phoneNumber: user?.phone_number,
+          areaCode: user?.area_code || null,
           ipAddress: ip,
           lastHeartbeat: now,
           lastDbWriteAt: now,
           hookState: (phone.hook_state as any) || 'on_hook',
+          supportedCodecs,
+          preferredCodec: dbCodec,
           telemetry: {
             rssi: phone.rssi ?? -52,
             freeHeap: phone.free_heap ?? undefined,
@@ -741,7 +931,7 @@ export class PhoneSwitchService {
           }
         };
 
-        this.phoneClients.set(deviceId, client);
+        this.replacePhoneClient(deviceId, client);
 
         const ackPayload: any = {
           type: 'register_ack',
@@ -763,6 +953,7 @@ export class PhoneSwitchService {
           hardwareProfile: phone.hardware_profile || 'western_electric_500',
           intercomEnabled: phone.intercom_enabled !== 0,
           hookFlashEnabled: phone.hook_flash_enabled !== 0,
+          callCodec: dbCodec,
           wrappedVmKey: phone.wrapped_vm_key || null
         };
         ws.send(JSON.stringify(ackPayload));
@@ -782,7 +973,9 @@ export class PhoneSwitchService {
           true
         );
 
-        homeAssistantMqttService.registerPhoneDiscovery(phone, user).catch(e => console.error(e));
+        if (phone.user_id && user) {
+          homeAssistantMqttService.registerPhoneDiscovery(phone, user).catch(e => console.error(e));
+        }
         console.log(`[Switch] Telephone registered: ${deviceId} (${ip}) - Paired: ${!!phone.user_id} - Bell: ${phone.bell_frequency_hz || 20}Hz`);
         return;
       }
@@ -793,8 +986,27 @@ export class PhoneSwitchService {
         return;
       }
 
+      const regClient = this.phoneClients.get(deviceId);
+      if (!regClient || regClient.ws !== ws) {
+        return;
+      }
+
+      // Unpaired devices may ONLY heartbeat or toggle hook_state (for spoken pairing prompt).
+      // All switchboard actions, dialing, HA MQTT triggers, service lines, and E2EE relay require userId!
+      if (!regClient.userId) {
+        if (type === 'heartbeat') {
+          regClient.lastHeartbeat = Date.now();
+          ws.send(JSON.stringify({ type: 'heartbeat_ack', timestamp: regClient.lastHeartbeat }));
+        } else if (type === 'hook_state' && (msg.state === 'off_hook' || msg.state === 'on_hook')) {
+          await this.handleHookStateChange(deviceId, msg.state);
+        } else {
+          ws.send(JSON.stringify({ type: 'auth_error', error: 'Unpaired device cannot invoke switchboard commands' }));
+        }
+        return;
+      }
+
       if (type === 'e2ee_pub') {
-        if (typeof msg.publicKey !== 'string') return;
+        if (typeof msg.publicKey !== 'string' || !isValidP256UncompressedPublicKey(msg.publicKey)) return;
         const call = (msg.callId ? this.activeCalls.get(msg.callId) : undefined) || this.deviceToCall.get(deviceId);
         if (!call || !this.isDeviceInCall(call, deviceId)) return;
 
@@ -811,9 +1023,21 @@ export class PhoneSwitchService {
           expectedIdentityPublicKey = pRow?.device_public_key || null;
         }
 
-        const identityPublicKey = typeof msg.identityPublicKey === 'string' ? msg.identityPublicKey : null;
-        const signature = typeof msg.signature === 'string' ? msg.signature : null;
-        const legacyUnsigned = !signature;
+        const identityPublicKey =
+          typeof msg.identityPublicKey === 'string' && isValidP256UncompressedPublicKey(msg.identityPublicKey)
+            ? msg.identityPublicKey.trim()
+            : null;
+        const signature = typeof msg.signature === 'string' ? msg.signature.trim() : null;
+
+        // Disallow legacyUnsigned downgrade whenever an identity key exists in DB or is supplied
+        if (expectedIdentityPublicKey && !signature) {
+          ws.send(JSON.stringify({ type: 'auth_error', error: 'Signed E2EE ephemeral key required for registered identity' }));
+          return;
+        }
+        if (identityPublicKey && !signature) {
+          return;
+        }
+        const legacyUnsigned = !expectedIdentityPublicKey && !identityPublicKey && !signature;
 
         call.participantPubKeys.set(deviceId, msg.publicKey);
         if (!call.participantE2eeMeta) call.participantE2eeMeta = new Map();
@@ -836,7 +1060,7 @@ export class PhoneSwitchService {
               identityPublicKey: peerMeta?.identityPublicKey || null,
               signature: peerMeta?.signature || null,
               expectedIdentityPublicKey: peerMeta?.expectedIdentityPublicKey || null,
-              legacyUnsigned: peerMeta?.legacyUnsigned ?? true
+              legacyUnsigned: peerMeta?.legacyUnsigned ?? false
             });
           }
         }
@@ -865,6 +1089,9 @@ export class PhoneSwitchService {
         if (!this.isDeviceInCall(call, deviceId) || !this.isDeviceInCall(call, msg.targetDeviceId)) {
           return;
         }
+        if (call.keyLeaderDeviceId && call.keyLeaderDeviceId !== deviceId) {
+          return;
+        }
 
         this.sendToDevice(msg.targetDeviceId, {
           type: 'e2ee_media_key',
@@ -880,12 +1107,160 @@ export class PhoneSwitchService {
         return;
       }
 
+      if (type === 'e2ee_request_safety_words' || type === 'e2ee_safety_words') {
+        const call = (msg.callId ? this.activeCalls.get(msg.callId) : undefined) || this.deviceToCall.get(deviceId);
+        if (!call || !this.isDeviceInCall(call, deviceId) || !regClient.ws || regClient.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        let spokenWords: string | null = null;
+        const rawIndices = Array.isArray(msg.wordIndices)
+          ? msg.wordIndices
+          : Array.isArray(msg.indices)
+            ? msg.indices
+            : null;
+        if (rawIndices && rawIndices.length >= 2) {
+          spokenWords = formatSafetyWordsFromIndices(Number(rawIndices[0]), Number(rawIndices[1]));
+        } else {
+          const rawWordList = Array.isArray(msg.words)
+            ? msg.words
+            : typeof msg.words === 'string'
+              ? msg.words.trim().split(/\s+/)
+              : [];
+          const cleanWords = rawWordList
+            .slice(0, 6)
+            .map((w: unknown) => SAFETY_WORDS_BY_LOWER.get(String(w).trim().toLowerCase()))
+            .filter((w: string | undefined): w is string => !!w);
+          if (cleanWords.length > 0) {
+            spokenWords = cleanWords.join(', ');
+          }
+        }
+        if (!spokenWords) return;
+
+        const speech = await TtsAudioService.synthesizeSpeech(
+          `Security verification code: ${spokenWords}. Again: ${spokenWords}.`,
+          undefined,
+          { cache: false }
+        );
+        void serviceLinesService.startRawPcmPlaybackSession(deviceId, speech, regClient.ws).catch(() => {});
+        return;
+      }
+
+      if (type === 'e2ee_tofu_alert') {
+        const call = (msg.callId ? this.activeCalls.get(msg.callId) : undefined) || this.deviceToCall.get(deviceId);
+        if (!call || !this.isDeviceInCall(call, deviceId)) return;
+
+        const sanitizeWords = (raw: unknown): string[] => {
+          const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+          return items
+            .flatMap((entry) => String(entry || '').trim().split(/\s+/))
+            .map((w) => SAFETY_WORDS_BY_LOWER.get(w.toLowerCase()))
+            .filter((w): w is string => Boolean(w))
+            .slice(0, 4);
+        };
+
+        const oldWords = sanitizeWords(msg.oldFingerprintWords);
+        const newWords = sanitizeWords(msg.newFingerprintWords);
+        const cleanPeerPub =
+          typeof msg.identityPublicKey === 'string' && isValidP256UncompressedPublicKey(msg.identityPublicKey)
+            ? msg.identityPublicKey.trim()
+            : undefined;
+
+        this.sendToUserWeb(
+          regClient.userId,
+          {
+            type: 'e2ee_tofu_alert',
+            callId: call.id,
+            deviceId,
+            sourceDeviceId: deviceId,
+            peerDeviceId: typeof msg.peerDeviceId === 'string' ? msg.peerDeviceId : null,
+            oldFingerprintWords: oldWords,
+            newFingerprintWords: newWords,
+            identityPublicKey: cleanPeerPub
+          },
+          false,
+          deviceId
+        );
+
+        if (!isWebDeviceId(deviceId) && regClient.ws.readyState === WebSocket.OPEN) {
+          const wordDesc = newWords.length > 0 ? ` New key words: ${newWords.join(', ')}.` : '';
+          const speech = await TtsAudioService.synthesizeSpeech(
+            `Security warning. The identity key for this peer has changed.${wordDesc} Dial 9 to trust this new key, or hang up immediately.`,
+            undefined,
+            { cache: false }
+          );
+          void serviceLinesService.startRawPcmPlaybackSession(deviceId, speech, regClient.ws).catch(() => {});
+        }
+        return;
+      }
+
+      if (type === 'e2ee_tofu_confirm_pin') {
+        const requestedTarget = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+        if (requestedTarget) {
+          const targetClient = this.phoneClients.get(requestedTarget);
+          if (!targetClient || targetClient.userId !== regClient.userId) return;
+          this.sendToDevice(requestedTarget, {
+            type: 'e2ee_tofu_confirm_pin',
+            callId: typeof msg.callId === 'string' ? msg.callId : undefined,
+            peerDeviceId: typeof msg.peerDeviceId === 'string' ? msg.peerDeviceId : undefined,
+            identityPublicKey: typeof msg.identityPublicKey === 'string' ? msg.identityPublicKey : undefined
+          });
+          return;
+        }
+
+        // If web UI confirmed without explicit targetDeviceId, route to hardware phone(s) of same user in call (or connected)
+        let forwarded = false;
+        if (isWebDeviceId(deviceId)) {
+          const call = (msg.callId ? this.activeCalls.get(msg.callId) : undefined) || this.deviceToCall.get(deviceId);
+          for (const [candId, cl] of this.phoneClients.entries()) {
+            if (cl.userId === regClient.userId && candId !== deviceId && (!call || this.isDeviceInCall(call, candId))) {
+              this.sendToDevice(candId, {
+                type: 'e2ee_tofu_confirm_pin',
+                callId: typeof msg.callId === 'string' ? msg.callId : undefined,
+                peerDeviceId: typeof msg.peerDeviceId === 'string' ? msg.peerDeviceId : undefined,
+                identityPublicKey: typeof msg.identityPublicKey === 'string' ? msg.identityPublicKey : undefined
+              });
+              forwarded = true;
+            }
+          }
+        }
+        if (!forwarded) {
+          this.sendToDevice(deviceId, {
+            type: 'e2ee_tofu_confirm_pin',
+            callId: typeof msg.callId === 'string' ? msg.callId : undefined,
+            peerDeviceId: typeof msg.peerDeviceId === 'string' ? msg.peerDeviceId : undefined,
+            identityPublicKey: typeof msg.identityPublicKey === 'string' ? msg.identityPublicKey : undefined
+          });
+        }
+        return;
+      }
+
+      if (type === 'update_codec_preference') {
+        const pref = String(msg.preferredCodec || '').trim();
+        if (pref === 'auto' || pref === 'pcm16' || pref === 'ima_adpcm' || pref === 'opus') {
+          regClient.preferredCodec = pref;
+        }
+        return;
+      }
+
       if (type === 'calibration_sample') {
         acousticCalibrationService.handleCalibrationSample(
           deviceId,
           Number(msg.frequency),
           Number(msg.rmsAmplitude)
         );
+        return;
+      }
+
+      if (type === 'voicemail_chunk_ack') {
+        const vmSess = this.activeVmInboxSessions.get(deviceId);
+        if (vmSess && Number(msg.vmId) === vmSess.activeVmId) {
+          const ackSeq = Number(msg.seq);
+          if (Number.isInteger(ackSeq) && ackSeq >= 0) {
+            vmSess.ackVmId = Number(msg.vmId);
+            vmSess.ackSeq = Math.max(vmSess.ackSeq ?? -1, ackSeq);
+            vmSess.ackWakeFn?.();
+          }
+        }
         return;
       }
 
@@ -1010,6 +1385,10 @@ export class PhoneSwitchService {
       }
 
       case 'web_dial': {
+        if (regClient.isMonitorOnly) {
+          ws.send(JSON.stringify({ type: 'auth_error', error: 'Monitor-only socket cannot initiate calls' }));
+          break;
+        }
         if (msg.destination) {
           await this.initiateCall(deviceId, String(msg.destination));
         }
@@ -1018,13 +1397,39 @@ export class PhoneSwitchService {
     }
   }
 
-  private async getOrCreatePendingEnrollment(deviceId: string, ip: string): Promise<{ word: string; numeric: string; fullCode: string }> {
+  private allowUnpairedRegistrationIp(ip: string): boolean {
+    const now = Date.now();
+    const key = ip || 'unknown';
+    const entry = this.unpairedRegistrationTracker.get(key);
+    if (!entry || now > entry.resetAt) {
+      this.unpairedRegistrationTracker.set(key, { count: 1, resetAt: now + 3600_000 });
+      return true;
+    }
+    if (entry.count >= this.MAX_UNPAIRED_ENROLLMENTS_PER_IP_HOUR) {
+      return false;
+    }
+    entry.count++;
+    return true;
+  }
+
+  private async getOrCreatePendingEnrollment(
+    deviceId: string,
+    ip: string,
+    devicePublicKey?: string | null
+  ): Promise<{ word: string; numeric: string; fullCode: string }> {
+    const cleanPubKey = isValidP256UncompressedPublicKey(devicePublicKey) ? String(devicePublicKey).trim() : null;
     const pending = await queryOne<any>(
       'SELECT * FROM pending_device_enrollments WHERE device_id = ? AND expires_at > datetime("now")',
       [deviceId]
     );
 
     if (pending) {
+      if (!pending.device_public_key && cleanPubKey) {
+        await execute(
+          'UPDATE pending_device_enrollments SET device_public_key = ? WHERE device_id = ?',
+          [cleanPubKey, deviceId]
+        );
+      }
       const word = pending.pairing_code_word;
       const numeric = pending.pairing_code_numeric;
       const fullCode = pending.pairing_code || `${word}-${numeric}`;
@@ -1036,9 +1441,9 @@ export class PhoneSwitchService {
     const fullCode = `${word}-${numeric}`;
 
     await execute(
-      `INSERT OR REPLACE INTO pending_device_enrollments (device_id, ip_address, pairing_code_word, pairing_code_numeric, pairing_code, expires_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now', '+24 hours'))`,
-      [deviceId, ip, word, numeric, fullCode]
+      `INSERT OR REPLACE INTO pending_device_enrollments (device_id, ip_address, pairing_code_word, pairing_code_numeric, pairing_code, device_public_key, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))`,
+      [deviceId, ip, word, numeric, fullCode, cleanPubKey]
     );
 
     return { word, numeric, fullCode };
@@ -1046,7 +1451,7 @@ export class PhoneSwitchService {
 
   public async handleHookFlash(deviceId: string) {
     const client = this.phoneClients.get(deviceId);
-    if (!client) return;
+    if (!client || !client.userId) return;
 
     if (!isWebDeviceId(deviceId)) {
       const phone = await queryOne<any>('SELECT hook_flash_enabled FROM phones WHERE device_id = ?', [deviceId]);
@@ -1094,7 +1499,7 @@ export class PhoneSwitchService {
       });
     }
 
-    if (!isWebDeviceId(deviceId)) {
+    if (!isWebDeviceId(deviceId) && client?.userId) {
       homeAssistantMqttService.publishHookState(deviceId, state === 'off_hook');
     }
 
@@ -1104,14 +1509,20 @@ export class PhoneSwitchService {
       }
       serviceLinesService.cancelRingbackTest(deviceId);
 
-      // Unclaimed phone off-hook -> speak pairing code!
+      // Unclaimed phone off-hook -> speak pairing code AND device public key fingerprint words!
       if (!isWebDeviceId(deviceId) && !client?.userId) {
-        const phone = await queryOne<any>('SELECT user_id, ip_address FROM phones WHERE device_id = ?', [deviceId]);
+        const phone = await queryOne<any>('SELECT user_id, ip_address, device_public_key FROM phones WHERE device_id = ?', [deviceId]);
         if (!phone?.user_id && client?.ws) {
-          const enrollment = await this.getOrCreatePendingEnrollment(deviceId, client.ipAddress || phone?.ip_address || '127.0.0.1');
+          const enrollment = await this.getOrCreatePendingEnrollment(
+            deviceId,
+            client.ipAddress || phone?.ip_address || '127.0.0.1',
+            phone?.device_public_key
+          );
           const spelledWord = enrollment.word.split('').join(' ');
           const spelledDigits = enrollment.numeric.split('').join(' ');
-          const prompt = `DecaTone setup. Your pairing code is ${enrollment.word}, spelled ${spelledWord}, dash ${spelledDigits}. Again, ${enrollment.word}, ${spelledDigits}.`;
+          const fp = phone?.device_public_key ? computePublicKeyFingerprint(phone.device_public_key) : null;
+          const fpPhrase = fp ? ` Device verification words: ${fp.words}.` : '';
+          const prompt = `DecaTone setup. Your pairing code is ${enrollment.word}, spelled ${spelledWord}, dash ${spelledDigits}.${fpPhrase} Again, ${enrollment.word}, ${spelledDigits}.`;
           const speech = await TtsAudioService.synthesizeSpeech(prompt, undefined, { cache: false });
           serviceLinesService.startRawPcmPlaybackSession(deviceId, speech, client.ws);
           return;
@@ -1210,6 +1621,7 @@ export class PhoneSwitchService {
       const vmSess = this.activeVmInboxSessions.get(deviceId);
       if (vmSess) {
         this.activeVmInboxSessions.delete(deviceId);
+        vmSess.ackWakeFn?.();
         vmSess.wakeFn?.();
       }
 
@@ -1268,7 +1680,7 @@ export class PhoneSwitchService {
     diagnostics?: { pps?: number; breakRatio?: number; pulseCount?: number; pulseDurationsMs?: number[] }
   ) {
     const client = this.phoneClients.get(deviceId);
-    if (!client) return;
+    if (!client || !client.userId) return;
 
     // Persist rotary dial governor speed & break ratio telemetry
     if (diagnostics && (typeof diagnostics.pps === 'number' || typeof diagnostics.breakRatio === 'number')) {
@@ -1305,6 +1717,7 @@ export class PhoneSwitchService {
       };
       vmInboxSession.command = cmdMap[digit];
       this.sendToDevice(deviceId, { type: 'voicemail_playback_abort', vmId: vmInboxSession.activeVmId });
+      vmInboxSession.ackWakeFn?.();
       vmInboxSession.wakeFn?.();
       return;
     }
@@ -1347,7 +1760,13 @@ export class PhoneSwitchService {
           serviceLinesService.stopRawPcmPlaybackSession(vmCall.callerDeviceId);
 
           // Seal and save whatever partial audio was recorded so far as zero-access voicemail
-          await this.sealAndSaveVoicemail(vmCall);
+          await this.sealAndSaveVoicemail(vmCall).catch((err) => {
+            console.error('[Switch] Partial screening voicemail seal error:', err);
+          });
+
+          if (!this.activeCalls.has(vmCall.id) || this.phoneClients.get(deviceId)?.ws.readyState !== WebSocket.OPEN) {
+            return;
+          }
 
           // Transition to connected two-way E2EE call
           vmCall.state = 'connected';
@@ -1361,10 +1780,14 @@ export class PhoneSwitchService {
             await execute('UPDATE calls SET status = ? WHERE id = ?', ['connected', vmCall.cdrId]);
           }
 
+          const negotiatedCodec = this.negotiateCallCodec(vmCall);
+          vmCall.negotiatedCodec = negotiatedCodec;
+
           this.sendToDevice(vmCall.callerDeviceId, {
             type: 'call_connected',
             callId: vmCall.id,
             isKeyLeader: true,
+            negotiatedCodec,
             calleeNumber: vmCall.calleeNumber,
             calleeName: vmCall.calleeName,
             sessionKey: vmCall.sessionKey
@@ -1374,6 +1797,7 @@ export class PhoneSwitchService {
             type: 'call_connected',
             callId: vmCall.id,
             isKeyLeader: deviceId === vmCall.keyLeaderDeviceId,
+            negotiatedCodec,
             callerNumber: vmCall.callerNumber,
             callerName: vmCall.callerName,
             sessionKey: vmCall.sessionKey
@@ -1438,8 +1862,20 @@ export class PhoneSwitchService {
         return;
       }
 
+      if (digit === '5') {
+        this.sendToDevice(deviceId, { type: 'e2ee_request_safety_words', callId: activeCall.id });
+        this.sendToDevice(deviceId, { type: 'play_tone', tone: 'chirp' });
+        return;
+      }
+
       if (digit === '8') {
         await this.parkCall(activeCall, deviceId);
+        return;
+      }
+
+      if (digit === '9') {
+        this.sendToDevice(deviceId, { type: 'e2ee_tofu_confirm_pin', callId: activeCall.id });
+        this.sendToDevice(deviceId, { type: 'play_tone', tone: 'chirp' });
         return;
       }
 
@@ -1535,15 +1971,15 @@ export class PhoneSwitchService {
         const targetExt = currentBuffer.substring(1);
         this.clearDialBuffer(deviceId);
         console.log(`[Switch] Direct-to-Voicemail Memo to extension ${targetExt} by ${deviceId}`);
-        const targetUser = await queryOne<any>('SELECT * FROM users WHERE phone_number = ?', [targetExt]);
-        if (targetUser && !targetUser.is_disabled) {
+        const resolvedTarget = await resolveUserByDialedNumber(targetExt, client.areaCode);
+        if (resolvedTarget.user && !resolvedTarget.user.is_disabled) {
           const callerUser = client.userId ? await queryOne<any>('SELECT * FROM users WHERE id = ?', [client.userId]) : null;
           await this.routeToVoicemail(
             deviceId,
             callerUser?.id,
             callerUser?.phone_number || 'Unknown',
             callerUser?.display_name || callerUser?.username || 'Caller',
-            targetUser
+            resolvedTarget.user
           );
         } else {
           this.sendToDevice(deviceId, { type: 'play_tone', tone: 'reorder' });
@@ -1686,7 +2122,7 @@ export class PhoneSwitchService {
     const client = this.phoneClients.get(deviceId);
     this.clearDialBuffer(deviceId);
 
-    if (!buffer) return;
+    if (!buffer || !client?.userId) return;
 
     // 0. Emergency Numbers Intercept
     if (EMERGENCY_NUMBERS.has(buffer)) {
@@ -1750,7 +2186,7 @@ export class PhoneSwitchService {
 
     if (buffer.startsWith('072') && client?.userId) {
       const targetExt = buffer.slice(3).trim();
-      if (!targetExt || targetExt === client.phoneNumber || EMERGENCY_NUMBERS.has(targetExt)) {
+      if (!targetExt || targetExt === client.phoneNumber || isReservedNumberOrPrefix(targetExt)) {
         this.sendToDevice(deviceId, { type: 'play_tone', tone: 'reorder' });
         return;
       }
@@ -1964,6 +2400,9 @@ export class PhoneSwitchService {
    */
   private async tryHandleHomeAssistantTrigger(deviceId: string, buffer: string): Promise<boolean> {
     const client = this.phoneClients.get(deviceId);
+    if (!client?.userId) {
+      return false;
+    }
     const haSettings = await homeAssistantMqttService.getMqttSettings();
     if (haSettings.enabled !== 'true') {
       return false;
@@ -1982,8 +2421,8 @@ export class PhoneSwitchService {
       return false;
     }
 
-    const existingUser = await queryOne<{ id: number }>('SELECT id FROM users WHERE phone_number = ?', [buffer]);
-    if (existingUser) {
+    const existingRes = await resolveUserByDialedNumber(buffer, client.areaCode);
+    if (existingRes.user || existingRes.ambiguous) {
       return false;
     }
 
@@ -2017,7 +2456,8 @@ export class PhoneSwitchService {
     const inviterClient = this.phoneClients.get(inviterDeviceId);
     if (!inviterClient?.userId) return;
 
-    const targetUser = await queryOne<any>('SELECT * FROM users WHERE phone_number = ?', [targetExtension.trim()]);
+    const targetRes = await resolveUserByDialedNumber(targetExtension.trim(), inviterClient.areaCode);
+    const targetUser = targetRes.user;
     if (!targetUser || targetUser.is_disabled) {
       this.sendToDevice(inviterDeviceId, { type: 'play_tone', tone: 'reorder' });
       return;
@@ -2109,8 +2549,16 @@ export class PhoneSwitchService {
   }
 
   // Initiate Outbound Call (with Call Forwarding hopCount <= 3 loop guard & full CDR lifecycle)
-  public async initiateCall(callerDeviceId: string, destinationNumber: string, hopCount = 0): Promise<void> {
+  public async initiateCall(
+    callerDeviceId: string,
+    destinationNumber: string,
+    hopCount = 0,
+    dialAreaCode?: string | null
+  ): Promise<void> {
     const callerClient = this.phoneClients.get(callerDeviceId);
+    if (!callerClient?.userId || callerClient.isMonitorOnly) {
+      return;
+    }
     const dest = destinationNumber.trim();
 
     if (!dest) {
@@ -2118,23 +2566,30 @@ export class PhoneSwitchService {
       return;
     }
 
-    // Emergency Calling Intercept
+    const callerUser = callerClient?.userId ? await queryOne<any>('SELECT * FROM users WHERE id = ?', [callerClient.userId]) : null;
+    if (!callerUser || callerUser.is_disabled) {
+      this.sendToDevice(callerDeviceId, { type: 'auth_error', error: 'Account is disabled or unavailable' });
+      this.sendToDevice(callerDeviceId, { type: 'play_tone', tone: 'reorder' });
+      return;
+    }
+
+    // Emergency Calling Intercept (always guarded, even on forwards)
     if (EMERGENCY_NUMBERS.has(dest)) {
       await this.handleEmergencyIntercept(callerDeviceId, dest);
       return;
     }
 
-    // Special service lines / feature codes / speed dials / voicemail inbox ('0') / HA 90x
+    // Special service lines / feature codes / speed dials / voicemail inbox ('0') / HA 90x: ONLY allowed when directly dialed (hopCount === 0)!
     if (
-      ['0', '00', '411', '111', '119', '099', '611', '711', '567', '300', '069', '073', '078', '079'].includes(dest) ||
-      dest.startsWith('072') ||
-      (hopCount === 0 && /^[1-9]$/.test(dest))
+      hopCount === 0 &&
+      (['0', '00', '411', '111', '119', '099', '611', '711', '567', '300', '069', '073', '078', '079'].includes(dest) ||
+        dest.startsWith('072') ||
+        /^[1-9]$/.test(dest))
     ) {
       await this.processCompletedDialBuffer(callerDeviceId, dest);
       return;
     }
 
-    const callerUser = callerClient?.userId ? await queryOne<any>('SELECT * FROM users WHERE id = ?', [callerClient.userId]) : null;
     const callerNumber = callerUser?.phone_number || 'Unknown';
     const callerName = callerUser?.display_name || callerUser?.username || 'Caller';
 
@@ -2152,10 +2607,11 @@ export class PhoneSwitchService {
       dest.length > 1 &&
       !['069', '072', '073', '078', '079', '00', '099'].some(p => dest.startsWith(p))
     ) {
-      const exactUser = await queryOne<any>('SELECT * FROM users WHERE phone_number = ?', [dest]);
-      if (!exactUser) {
+      const exactRes = await resolveUserByDialedNumber(dest, dialAreaCode ?? callerUser?.area_code);
+      if (!exactRes.user && !exactRes.ambiguous) {
         const memoTargetExt = dest.substring(1);
-        const memoTargetUser = await queryOne<any>('SELECT * FROM users WHERE phone_number = ?', [memoTargetExt]);
+        const memoRes = await resolveUserByDialedNumber(memoTargetExt, dialAreaCode ?? callerUser?.area_code);
+        const memoTargetUser = memoRes.user;
         if (memoTargetUser && !memoTargetUser.is_disabled) {
           console.log(`[Switch] Direct-to-Voicemail Memo to extension ${memoTargetExt} by ${callerDeviceId}`);
           await this.routeToVoicemail(callerDeviceId, callerUser?.id, callerNumber, callerName, memoTargetUser);
@@ -2164,7 +2620,18 @@ export class PhoneSwitchService {
       }
     }
 
-    const calleeUser = await queryOne<any>('SELECT * FROM users WHERE phone_number = ?', [dest]);
+    const resolvedCallee = await resolveUserByDialedNumber(dest, dialAreaCode ?? callerUser?.area_code);
+    if (resolvedCallee.ambiguous) {
+      console.log(`[Switch] Call failed: Extension ${dest} is ambiguous across area codes.`);
+      this.sendToDevice(callerDeviceId, {
+        type: 'call_error',
+        reason: 'ambiguous_number',
+        message: 'Multiple accounts match this extension. Include area code.'
+      });
+      this.sendToDevice(callerDeviceId, { type: 'play_tone', tone: 'reorder' });
+      return;
+    }
+    const calleeUser = resolvedCallee.user;
     if (!calleeUser) {
       if (hopCount === 0 && (await this.tryHandleHomeAssistantTrigger(callerDeviceId, dest))) {
         return;
@@ -2188,11 +2655,16 @@ export class PhoneSwitchService {
     const allCalleePhones = await query<any>('SELECT * FROM phones WHERE user_id = ? ORDER BY id ASC', [calleeUser.id]);
     const forwardingPhone = allCalleePhones.find(p => p.call_forwarding_enabled === 1 && p.forward_to_number);
     if (forwardingPhone && forwardingPhone.forward_to_number && forwardingPhone.forward_to_number !== calleeUser.phone_number) {
+      const fwdTarget = String(forwardingPhone.forward_to_number).trim();
+      if (isReservedNumberOrPrefix(fwdTarget)) {
+        this.sendToDevice(callerDeviceId, { type: 'play_tone', tone: 'reorder' });
+        return;
+      }
       if (hopCount < 3) {
         console.log(
-          `[Switch] Forwarding call for ${calleeUser.phone_number} -> ${forwardingPhone.forward_to_number} (hop ${hopCount + 1})`
+          `[Switch] Forwarding call for ${calleeUser.phone_number} -> ${fwdTarget} (hop ${hopCount + 1})`
         );
-        return this.initiateCall(callerDeviceId, forwardingPhone.forward_to_number, hopCount + 1);
+        return this.initiateCall(callerDeviceId, fwdTarget, hopCount + 1, calleeUser.area_code || null);
       } else {
         console.warn(`[Switch] Call forwarding loop limit (3 hops) reached at ${calleeUser.phone_number}; routing to voicemail.`);
         await this.routeToVoicemail(callerDeviceId, callerUser?.id, callerNumber, callerName, calleeUser);
@@ -2297,6 +2769,18 @@ export class PhoneSwitchService {
     }
 
     if (busyDeviceId) {
+      const prevWaiting = this.waitingCalls.get(busyDeviceId);
+      if (prevWaiting) {
+        clearTimeout(prevWaiting.ringTimeoutTimer);
+        this.waitingCalls.delete(busyDeviceId);
+        if (prevWaiting.cdrId) {
+          execute(
+            "UPDATE calls SET status = 'missed', duration_sec = 0, ended_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'ringing'",
+            [prevWaiting.cdrId]
+          ).catch(() => {});
+        }
+      }
+
       console.log(`[Switch] Callee active on ${busyDeviceId}. Sending in-ear call waiting tone.`);
       this.sendToDevice(busyDeviceId, {
         type: 'play_tone',
@@ -2692,6 +3176,8 @@ export class PhoneSwitchService {
 
     const callerSlot = this.getOrAssignCallSlot(call, call.callerDeviceId);
     const calleeSlot = call.calleeDeviceId ? this.getOrAssignCallSlot(call, call.calleeDeviceId) : 1;
+    const negotiatedCodec = this.negotiateCallCodec(call);
+    call.negotiatedCodec = negotiatedCodec;
 
     this.sendToDevice(call.callerDeviceId, {
       type: 'call_connected',
@@ -2699,6 +3185,7 @@ export class PhoneSwitchService {
       isKeyLeader: call.callerDeviceId === call.keyLeaderDeviceId,
       senderSlot: callerSlot,
       isGroupCall: !!call.isGroupCall,
+      negotiatedCodec,
       calleeNumber: call.calleeNumber,
       calleeName: call.calleeName,
       sessionKey: call.sessionKey
@@ -2711,6 +3198,7 @@ export class PhoneSwitchService {
         isKeyLeader: call.calleeDeviceId === call.keyLeaderDeviceId,
         senderSlot: calleeSlot,
         isGroupCall: !!call.isGroupCall,
+        negotiatedCodec,
         callerNumber: call.callerNumber,
         callerName: call.callerName,
         sessionKey: call.sessionKey
@@ -2921,7 +3409,7 @@ export class PhoneSwitchService {
       return 0;
     }
 
-    const sealed = VoicemailCryptoService.sealAudioForRecipient(wavBuffer, calleeUser.encryption_public_key);
+    const sealed = VoicemailCryptoService.sealAudioChunkedForRecipient(wavBuffer, calleeUser.encryption_public_key);
     const filename = `vm_${calleeUser.id}_${crypto.randomUUID()}.enc`;
     const encFilePath = path.join(VOICEMAILS_DIR, filename);
 
@@ -3004,7 +3492,7 @@ export class PhoneSwitchService {
       if (voicemails.length === 0) {
         const speech = await TtsAudioService.synthesizeSpeech('You have no messages in your voicemail inbox.');
         await serviceLinesService.startRawPcmPlaybackSession(deviceId, speech, client.ws);
-        if (this.activeVmInboxSessions.has(deviceId)) {
+        if (this.activeVmInboxSessions.get(deviceId) === vmState) {
           this.sendToDevice(deviceId, { type: 'call_ended', callId: sessionCallId, reason: 'service_completed' });
         }
         return;
@@ -3016,7 +3504,7 @@ export class PhoneSwitchService {
       await serviceLinesService.streamAudioBuffer(client.ws, Buffer.concat([countSpeech, shortPause]), deviceId);
 
       for (let i = 0; i < voicemails.length; i++) {
-        if (!this.activeVmInboxSessions.has(deviceId) || client.ws.readyState !== WebSocket.OPEN) {
+        if (this.activeVmInboxSessions.get(deviceId) !== vmState || client.ws.readyState !== WebSocket.OPEN) {
           return;
         }
 
@@ -3034,7 +3522,7 @@ export class PhoneSwitchService {
           deviceId
         );
 
-        if (!this.activeVmInboxSessions.has(deviceId) || client.ws.readyState !== WebSocket.OPEN) {
+        if (this.activeVmInboxSessions.get(deviceId) !== vmState || client.ws.readyState !== WebSocket.OPEN) {
           return;
         }
 
@@ -3045,51 +3533,136 @@ export class PhoneSwitchService {
         if (vmState.command === 'next') {
           continue;
         }
+        if (vmState.command === 'delete') {
+          await execute('UPDATE voicemails SET is_read = 1 WHERE id = ? AND user_id = ?', [vm.id, userId]);
+          await execute('DELETE FROM voicemails WHERE id = ? AND user_id = ?', [vm.id, userId]);
+          if (vm.audio_url && !String(vm.audio_url).startsWith('data:')) {
+            try {
+              const encPath = path.join(VOICEMAILS_DIR, path.basename(vm.audio_url));
+              if (fs.existsSync(encPath)) fs.unlinkSync(encPath);
+            } catch {}
+          }
+          const delSpeech = await TtsAudioService.synthesizeSpeech('Message deleted.');
+          await serviceLinesService.streamAudioBuffer(client.ws, delSpeech, deviceId);
+          continue;
+        }
+        if (vmState.command === 'keep') {
+          await execute('UPDATE voicemails SET is_read = 1 WHERE id = ? AND user_id = ?', [vm.id, userId]);
+          const savedSpeech = await TtsAudioService.synthesizeSpeech('Message saved.');
+          await serviceLinesService.streamAudioBuffer(client.ws, savedSpeech, deviceId);
+          continue;
+        }
 
         if (vm.ephemeral_public_key && vm.audio_url && !vm.audio_url.startsWith('data:')) {
           const encPath = path.join(VOICEMAILS_DIR, path.basename(vm.audio_url));
           if (fs.existsSync(encPath)) {
-            const rawEnc = await fs.promises.readFile(encPath);
+            const stat = await fs.promises.stat(encPath);
+            const fh = await fs.promises.open(encPath, 'r');
+            try {
+              const head16 = Buffer.alloc(16);
+              await fh.read(head16, 0, Math.min(16, stat.size), 0);
+              const isChunkedV2 = VoicemailCryptoService.isChunkedVoicemailBuffer(head16);
+              const parsedHdr = isChunkedV2 ? VoicemailCryptoService.parseChunkedHeader(head16) : null;
 
-            // Chunked [0x03] streaming avoids Base64 inflation, 2MB WS frame limit, and ESP32 RAM spikes
-            client.ws.send(
-              JSON.stringify({
-                type: 'voicemail_stream_start',
-                vmId: vm.id,
-                ephemeralPublicKey: vm.ephemeral_public_key,
-                iv: vm.encryption_iv,
-                tag: vm.encryption_tag,
-                totalBytes: rawEnc.length,
-                durationSec: vm.duration_sec || 1,
-                format: 'wav_enc'
-              })
-            );
+              vmState.ackSeq = -1;
+              vmState.ackVmId = -1;
 
-            const CHUNK_SIZE = 32768;
-            let seq = 0;
-            for (let offset = 0; offset < rawEnc.length; offset += CHUNK_SIZE) {
-              if (!this.activeVmInboxSessions.has(deviceId) || client.ws.readyState !== WebSocket.OPEN || vmState.command) {
-                break;
+              // Chunked [0x03] streaming avoids Base64 inflation, 2MB WS frame limit, and ESP32 RAM spikes
+              client.ws.send(
+                JSON.stringify({
+                  type: 'voicemail_stream_start',
+                  vmId: vm.id,
+                  ephemeralPublicKey: vm.ephemeral_public_key,
+                  iv: vm.encryption_iv,
+                  tag: vm.encryption_tag,
+                  totalBytes: stat.size,
+                  durationSec: vm.duration_sec || 1,
+                  format: isChunkedV2 ? 'dtvm2' : 'wav_enc',
+                  chunkedV2: isChunkedV2,
+                  totalPlainBytes: parsedHdr?.totalPlainBytes || undefined,
+                  chunkSize: parsedHdr?.chunkSize || undefined
+                })
+              );
+
+              const CHUNK_SIZE = 32768;
+              const WINDOW_CHUNKS = 4; // 128 KB bounded in-flight window for 2 MB PSRAM devices
+              let seq = 0;
+              let ackAwareClient = false;
+              let ackWaitTimedOutTotalMs = 0;
+
+              for (let offset = 0; offset < stat.size; offset += CHUNK_SIZE) {
+                if (this.activeVmInboxSessions.get(deviceId) !== vmState || client.ws.readyState !== WebSocket.OPEN || vmState.command) {
+                  break;
+                }
+
+                // Backpressure credit window wait before dispatching beyond WINDOW_CHUNKS
+                let abortStalled = false;
+                while (
+                  seq - (vmState.ackSeq ?? -1) >= WINDOW_CHUNKS &&
+                  this.activeVmInboxSessions.get(deviceId) === vmState &&
+                  client.ws.readyState === WebSocket.OPEN &&
+                  !vmState.command
+                ) {
+                  if (vmState.ackVmId === vm.id) ackAwareClient = true;
+                  const waitMs = ackAwareClient ? 8000 : 800;
+                  const timedOut = await new Promise<boolean>((resolve) => {
+                    const t = setTimeout(() => {
+                      vmState.ackWakeFn = undefined;
+                      resolve(true);
+                    }, waitMs);
+                    if (typeof t.unref === 'function') t.unref();
+                    vmState.ackWakeFn = () => {
+                      clearTimeout(t);
+                      vmState.ackWakeFn = undefined;
+                      resolve(false);
+                    };
+                  });
+                  if (vmState.ackVmId === vm.id) ackAwareClient = true;
+                  if (timedOut) {
+                    if (!ackAwareClient) {
+                      // Legacy non-acking client fallback: slowly advance credit so playback doesn't stall
+                      break;
+                    }
+                    ackWaitTimedOutTotalMs += waitMs;
+                    if (ackWaitTimedOutTotalMs >= 60000) {
+                      abortStalled = true;
+                      break;
+                    }
+                  } else {
+                    ackWaitTimedOutTotalMs = 0;
+                  }
+                }
+                if (abortStalled) {
+                  break;
+                }
+
+                if (this.activeVmInboxSessions.get(deviceId) !== vmState || client.ws.readyState !== WebSocket.OPEN || vmState.command) {
+                  break;
+                }
+
+                const toRead = Math.min(CHUNK_SIZE, stat.size - offset);
+                const end = offset + toRead;
+                const isLast = end >= stat.size;
+                const frame = Buffer.allocUnsafe(8 + toRead);
+                frame[0] = 0x03;
+                frame.writeUInt32BE(vm.id >>> 0, 1);
+                frame.writeUInt16BE(seq & 0xffff, 5);
+                frame[7] = (isLast ? 0x01 : 0x00) | (isChunkedV2 ? 0x02 : 0x00);
+
+                const { bytesRead } = await fh.read(frame, 8, toRead, offset);
+                client.ws.send(bytesRead === toRead ? frame : frame.subarray(0, 8 + bytesRead));
+                seq++;
+                await new Promise<void>((r) => setImmediate(r));
               }
-              const end = Math.min(offset + CHUNK_SIZE, rawEnc.length);
-              const isLast = end >= rawEnc.length ? 1 : 0;
-              const slice = rawEnc.subarray(offset, end);
-              const frame = Buffer.allocUnsafe(8 + slice.length);
-              frame[0] = 0x03;
-              frame.writeUInt32BE(vm.id >>> 0, 1);
-              frame.writeUInt16BE(seq & 0xffff, 5);
-              frame[7] = isLast;
-              slice.copy(frame, 8);
-              client.ws.send(frame);
-              seq++;
-              await new Promise<void>((r) => setImmediate(r));
+            } finally {
+              await fh.close().catch(() => {});
             }
 
             // Wait for client voicemail_playback_done ACK, rotary menu interrupt, or duration-scaled safety timeout (uncapped!)
-            if (!vmState.command && this.activeVmInboxSessions.has(deviceId) && client.ws.readyState === WebSocket.OPEN) {
+            if (!vmState.command && this.activeVmInboxSessions.get(deviceId) === vmState && client.ws.readyState === WebSocket.OPEN) {
               const timeoutMs = Math.max(15000, (vm.duration_sec || 2) * 1000 + 8000);
               await new Promise<void>((resolve) => {
-                if (vmState.playbackDoneVmId === vm.id || vmState.command || !this.activeVmInboxSessions.has(deviceId)) {
+                if (vmState.playbackDoneVmId === vm.id || vmState.command || this.activeVmInboxSessions.get(deviceId) !== vmState) {
                   return resolve();
                 }
                 const t = setTimeout(() => {
@@ -3110,11 +3683,11 @@ export class PhoneSwitchService {
           await serviceLinesService.streamAudioBuffer(client.ws, pcm, deviceId);
         }
 
-        if (!this.activeVmInboxSessions.has(deviceId) || client.ws.readyState !== WebSocket.OPEN) {
+        if (this.activeVmInboxSessions.get(deviceId) !== vmState || client.ws.readyState !== WebSocket.OPEN) {
           return;
         }
 
-        const postCmd = (this.activeVmInboxSessions.get(deviceId) || vmState).command;
+        const postCmd = vmState.command;
         if (postCmd === 'replay') {
           i--;
           continue;
@@ -3140,13 +3713,15 @@ export class PhoneSwitchService {
         }
       }
 
-      if (this.activeVmInboxSessions.has(deviceId) && client.ws.readyState === WebSocket.OPEN) {
+      if (this.activeVmInboxSessions.get(deviceId) === vmState && client.ws.readyState === WebSocket.OPEN) {
         const outro = await TtsAudioService.synthesizeSpeech('End of messages.');
         await serviceLinesService.streamAudioBuffer(client.ws, outro, deviceId);
         this.sendToDevice(deviceId, { type: 'call_ended', callId: sessionCallId, reason: 'service_completed' });
       }
     } finally {
-      this.activeVmInboxSessions.delete(deviceId);
+      if (this.activeVmInboxSessions.get(deviceId) === vmState) {
+        this.activeVmInboxSessions.delete(deviceId);
+      }
     }
   }
 
@@ -3159,6 +3734,10 @@ export class PhoneSwitchService {
       clearTimeout(call.ringTimeoutTimer);
       call.ringTimeoutTimer = undefined;
     }
+    if (call.parkTimeoutTimer) {
+      clearTimeout(call.parkTimeoutTimer);
+      call.parkTimeoutTimer = undefined;
+    }
 
     if (call.calleeUserId && this.activeVoicemailSessions.get(call.calleeUserId)?.id === call.id) {
       this.activeVoicemailSessions.delete(call.calleeUserId);
@@ -3168,7 +3747,11 @@ export class PhoneSwitchService {
     let recordedVmDuration = 0;
     if (call.state === 'voicemail') {
       serviceLinesService.stopRawPcmPlaybackSession(call.callerDeviceId);
-      recordedVmDuration = await this.sealAndSaveVoicemail(call);
+      try {
+        recordedVmDuration = await this.sealAndSaveVoicemail(call);
+      } catch (sealErr) {
+        console.error('[Switch] Failed to seal/save voicemail during terminateCall:', sealErr);
+      }
     }
 
     // Multi-party group call: if >1 participants remain, keep others connected and rotate keyLeader if needed!
@@ -3320,9 +3903,12 @@ export class PhoneSwitchService {
     }
   }
 
-  // Binary Audio Routing with Strict E2EE (0x01) & Voicemail (0x02) Framing
-  public handleAudioPacket(sourceDeviceId: string, packet: Buffer) {
+  // Binary Audio Routing with Strict E2EE (0x01/0x04/0x05/0x06) & Voicemail (0x02) Framing
+  public handleAudioPacket(sourceDeviceId: string, packet: Buffer, sourceWs?: WebSocket) {
     if (!packet || packet.length === 0) return;
+
+    const sourceClient = this.phoneClients.get(sourceDeviceId);
+    if (!sourceClient?.userId || (sourceWs && sourceClient.ws !== sourceWs)) return;
 
     if (serviceLinesService.isLoopbackActive(sourceDeviceId)) {
       serviceLinesService.handleLoopbackAudioPacket(sourceDeviceId, packet);
@@ -3337,10 +3923,14 @@ export class PhoneSwitchService {
     }
 
     if (call.state === 'connected') {
-      // Enforce E2EE framing: [0x01][keyId(1B)][iv12][tag16][ct] OR multi-party [0x04][slot(1B)][keyId(1B)][iv12][tag16][ct]
+      // Enforce E2EE framing:
+      // - Legacy PCM16: [0x01][keyId][iv12][tag16][ct] (>=30) OR multi-party [0x04][slot][keyId][iv12][tag16][ct] (>=31)
+      // - Codec-tagged: [0x05][codecId][keyId][iv12][tag16][ct] (>=31) OR multi-party [0x06][slot][codecId][keyId][iv12][tag16][ct] (>=32)
       const isStandardE2ee = packet.length >= 30 && packet[0] === 0x01;
       const isMultiPartyE2ee = packet.length >= 31 && packet[0] === 0x04;
-      if (!isStandardE2ee && !isMultiPartyE2ee) {
+      const isCodecStandardE2ee = packet.length >= 31 && packet[0] === 0x05;
+      const isCodecMultiPartyE2ee = packet.length >= 32 && packet[0] === 0x06;
+      if (!isStandardE2ee && !isMultiPartyE2ee && !isCodecStandardE2ee && !isCodecMultiPartyE2ee) {
         return;
       }
 
@@ -3350,6 +3940,11 @@ export class PhoneSwitchService {
         if (packet[0] === 0x01) {
           outboundPacket = Buffer.allocUnsafe(packet.length + 1);
           outboundPacket[0] = 0x04;
+          outboundPacket[1] = senderSlot & 0xff;
+          packet.subarray(1).copy(outboundPacket, 2);
+        } else if (packet[0] === 0x05) {
+          outboundPacket = Buffer.allocUnsafe(packet.length + 1);
+          outboundPacket[0] = 0x06;
           outboundPacket[1] = senderSlot & 0xff;
           packet.subarray(1).copy(outboundPacket, 2);
         } else {
@@ -3414,6 +4009,7 @@ export class PhoneSwitchService {
     const vmSess = this.activeVmInboxSessions.get(deviceId);
     if (vmSess) {
       this.activeVmInboxSessions.delete(deviceId);
+      vmSess.ackWakeFn?.();
       vmSess.wakeFn?.();
     }
     serviceLinesService.cleanupDevice(deviceId);
@@ -3503,6 +4099,9 @@ export class PhoneSwitchService {
     this.indexCallDevices(call);
 
     const slot = this.getOrAssignCallSlot(call, deviceId);
+    const prevCodec = call.negotiatedCodec || 'pcm16';
+    const negotiatedCodec = this.negotiateCallCodec(call);
+    call.negotiatedCodec = negotiatedCodec;
     this.sendToDevice(deviceId, { type: 'stop_tone' });
     this.sendToDevice(deviceId, { type: 'stop_ring' });
     this.sendToDevice(deviceId, {
@@ -3511,14 +4110,22 @@ export class PhoneSwitchService {
       isKeyLeader: deviceId === call.keyLeaderDeviceId,
       senderSlot: slot,
       isGroupCall: true,
+      negotiatedCodec,
       callerNumber: call.callerNumber,
       callerName: call.callerName,
       sessionKey: call.sessionKey
     });
 
-    // Notify existing participants with audible join chirp + participant_joined event for E2EE key sharing/rotation
+    // Notify existing participants with audible join chirp + participant_joined event (and codec downgrade notice if needed)
     for (const pDevId of call.participants) {
       if (pDevId !== deviceId) {
+        if (prevCodec !== negotiatedCodec) {
+          this.sendToDevice(pDevId, {
+            type: 'call_codec_changed',
+            callId: call.id,
+            negotiatedCodec
+          });
+        }
         this.sendToDevice(pDevId, { type: 'play_tone', tone: 'chirp' });
         this.sendToDevice(pDevId, {
           type: 'participant_joined',
@@ -3535,10 +4142,25 @@ export class PhoneSwitchService {
   }
 
   public async parkCall(call: ActiveCall, deviceId: string) {
+    if (call.isGroupCall && call.participants && call.participants.size > 2) {
+      this.sendToDevice(deviceId, { type: 'play_tone', tone: 'busy' });
+      return;
+    }
+
     const client = this.phoneClients.get(deviceId);
     call.state = 'parked';
     call.parkedByUserId = client?.userId;
     call.parkedByDeviceId = deviceId;
+
+    if (call.parkTimeoutTimer) {
+      clearTimeout(call.parkTimeoutTimer);
+    }
+    call.parkTimeoutTimer = setTimeout(async () => {
+      if (this.activeCalls.get(call.id)?.state === 'parked') {
+        await this.terminateCall(call.id, 'park_timeout');
+      }
+    }, 5 * 60 * 1000);
+    if (typeof call.parkTimeoutTimer.unref === 'function') call.parkTimeoutTimer.unref();
 
     const peerDeviceId = deviceId === call.callerDeviceId ? call.calleeDeviceId : call.callerDeviceId;
     const peerClient = this.phoneClients.get(peerDeviceId);
@@ -3563,6 +4185,10 @@ export class PhoneSwitchService {
   }
 
   public async resumeParkedCall(call: ActiveCall, deviceId: string) {
+    if (call.parkTimeoutTimer) {
+      clearTimeout(call.parkTimeoutTimer);
+      call.parkTimeoutTimer = undefined;
+    }
     const client = this.phoneClients.get(deviceId);
     call.state = 'connected';
     // Clear stale ephemeral pubkeys so both sides negotiate fresh forward-secret keys
@@ -3591,10 +4217,13 @@ export class PhoneSwitchService {
     serviceLinesService.stopRawPcmPlaybackSession(call.calleeDeviceId);
 
     this.sendToDevice(deviceId, { type: 'stop_tone' });
+    const negotiatedCodec = this.negotiateCallCodec(call);
+    call.negotiatedCodec = negotiatedCodec;
     this.sendToDevice(call.callerDeviceId, {
       type: 'call_connected',
       callId: call.id,
       isKeyLeader: call.callerDeviceId === call.keyLeaderDeviceId,
+      negotiatedCodec,
       calleeNumber: call.calleeNumber,
       calleeName: call.calleeName,
       sessionKey: call.sessionKey
@@ -3603,6 +4232,7 @@ export class PhoneSwitchService {
       type: 'call_connected',
       callId: call.id,
       isKeyLeader: call.calleeDeviceId === call.keyLeaderDeviceId,
+      negotiatedCodec,
       callerNumber: call.callerNumber,
       callerName: call.callerName,
       sessionKey: call.sessionKey
@@ -3676,6 +4306,7 @@ export class PhoneSwitchService {
     const vmSess = this.activeVmInboxSessions.get(deviceId);
     if (vmSess) {
       this.activeVmInboxSessions.delete(deviceId);
+      vmSess.ackWakeFn?.();
       vmSess.wakeFn?.();
     }
     serviceLinesService.cleanupDevice(deviceId);
@@ -3712,14 +4343,14 @@ export class PhoneSwitchService {
     }
 
     const activeCall = this.findCallByDevice(deviceId);
-    if (activeCall && activeCall.state !== 'parked') {
+    if (activeCall) {
       if (activeCall.state === 'ringing' && activeCall.ringingDevices && activeCall.ringingDevices.has(deviceId) && activeCall.ringingDevices.size > 1) {
         activeCall.ringingDevices.delete(deviceId);
         if (activeCall.calleeDeviceId === deviceId) {
           const nextRinging = activeCall.ringingDevices.values().next().value;
           if (nextRinging) activeCall.calleeDeviceId = nextRinging;
         }
-      } else {
+      } else if (activeCall.state !== 'parked' || activeCall.parkedByDeviceId !== deviceId) {
         await this.terminateCall(activeCall.id, 'disconnect', deviceId);
       }
     }
@@ -3735,6 +4366,18 @@ export class PhoneSwitchService {
       }
     }
 
+    // Prune expired unpaired registration rate-limit buckets (> 1 hour)
+    for (const [ipKey, entry] of this.unpairedRegistrationTracker.entries()) {
+      if (now >= entry.resetAt) {
+        this.unpairedRegistrationTracker.delete(ipKey);
+      }
+    }
+    while (this.unpairedRegistrationTracker.size > 10000) {
+      const oldestIp = this.unpairedRegistrationTracker.keys().next().value;
+      if (oldestIp === undefined) break;
+      this.unpairedRegistrationTracker.delete(oldestIp);
+    }
+
     for (const [deviceId, client] of this.phoneClients.entries()) {
       if (!client.isWebSoftphone && now - client.lastHeartbeat > 90000) {
         console.log(`[Switch] Device ${deviceId} heartbeat timed out.`);
@@ -3747,19 +4390,26 @@ export class PhoneSwitchService {
   }
 
   public handleWebSocketConnection(ws: WebSocket, req: any) {
-    const ip = req.headers['x-forwarded-for']?.toString().split(',')[0].trim() || req.socket.remoteAddress || '127.0.0.1';
+    const trustProxyEnabled = this.trustProxyGetter();
+    const forwardedIp = trustProxyEnabled ? req.headers['x-forwarded-for']?.toString().split(',')[0].trim() : '';
+    const ip = forwardedIp || req.socket.remoteAddress || '127.0.0.1';
     const wsAuthUser: AuthenticatedUser | null = req.wsAuthUser || null;
+    const wsChallengeNonce = crypto.randomBytes(16).toString('hex');
     let registeredDeviceId: string | null = null;
 
     if (wsAuthUser) {
       this.registerWebClient(ws, wsAuthUser);
+    } else {
+      try {
+        ws.send(JSON.stringify({ type: 'register_challenge', nonce: wsChallengeNonce }));
+      } catch {}
     }
 
     ws.on('message', async (data: WebSocket.RawData, isBinary: boolean) => {
       if (isBinary) {
         if (registeredDeviceId) {
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-          this.handleAudioPacket(registeredDeviceId, buf);
+          this.handleAudioPacket(registeredDeviceId, buf, ws);
         }
       } else {
         try {
@@ -3772,7 +4422,8 @@ export class PhoneSwitchService {
             () => registeredDeviceId,
             (id) => {
               registeredDeviceId = id;
-            }
+            },
+            wsChallengeNonce
           );
         } catch (e) {
           console.error('[Switch] JSON parse/message error:', e);
@@ -3829,9 +4480,14 @@ export class PhoneSwitchService {
           let originAllowed = allowedOrigins.has(origin);
           if (!originAllowed) {
             try {
-              const originHost = new URL(origin).host.toLowerCase();
+              const originUrl = new URL(origin);
+              const originHost = originUrl.host.toLowerCase();
               const reqHost = String(request.headers.host || '').toLowerCase();
-              if (reqHost && originHost === reqHost) {
+              const trustProxy = this.trustProxyGetter();
+              const fwdProto = trustProxy ? String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
+              const isTls = fwdProto ? fwdProto === 'https' : Boolean(request.socket?.encrypted);
+              const expectedOriginProto = isTls ? 'https:' : 'http:';
+              if (reqHost && originHost === reqHost && originUrl.protocol === expectedOriginProto) {
                 originAllowed = true;
               }
             } catch {}
@@ -3882,7 +4538,11 @@ export class PhoneSwitchService {
 
   public pushDeviceSettings(deviceId: string, settings: any): boolean {
     const client = this.phoneClients.get(deviceId);
-    if (!client || client.ws.readyState !== WebSocket.OPEN) return false;
+    if (!client) return false;
+    if (settings.callCodec && ['auto', 'pcm16', 'ima_adpcm', 'opus'].includes(String(settings.callCodec))) {
+      client.preferredCodec = settings.callCodec;
+    }
+    if (client.ws.readyState !== WebSocket.OPEN) return false;
     client.ws.send(
       JSON.stringify({
         type: 'update_settings',
@@ -3892,7 +4552,41 @@ export class PhoneSwitchService {
     return true;
   }
 
-  public notifyOtaUpdateAvailable(version: string, binaryUrl: string, sha256?: string | null) {
+  public negotiateCallCodec(call: ActiveCall): 'pcm16' | 'ima_adpcm' | 'opus' {
+    const devIds = new Set<string>();
+    if (call.callerDeviceId) devIds.add(call.callerDeviceId);
+    if (call.calleeDeviceId) devIds.add(call.calleeDeviceId);
+    if (call.participants) {
+      for (const d of call.participants) devIds.add(d);
+    }
+
+    const clients: PhoneSocketClient[] = [];
+    for (const d of devIds) {
+      const c = this.phoneClients.get(d);
+      if (c) clients.push(c);
+    }
+    if (clients.length === 0) return 'pcm16';
+
+    const supportsAll = (codec: string) =>
+      clients.every(c => (c.supportedCodecs && c.supportedCodecs.includes(codec)));
+
+    if (clients.some(c => c.preferredCodec === 'pcm16')) {
+      return 'pcm16';
+    }
+    if (clients.some(c => c.preferredCodec === 'ima_adpcm') && supportsAll('ima_adpcm')) {
+      return 'ima_adpcm';
+    }
+    if (supportsAll('opus') && (clients.some(c => c.preferredCodec === 'opus') || clients.every(c => !c.preferredCodec || c.preferredCodec === 'auto'))) {
+      return 'opus';
+    }
+    if (supportsAll('ima_adpcm')) {
+      return 'ima_adpcm';
+    }
+    return 'pcm16';
+  }
+
+  public notifyOtaUpdateAvailable(version: string, binaryUrl: string, sha256?: string | null, signature?: string | null) {
+    const sig = signature ?? (sha256 ? getEffectiveFirmwareSignature(version, sha256) : null);
     for (const [devId, client] of this.phoneClients.entries()) {
       if (!isWebDeviceId(devId) && client.ws.readyState === WebSocket.OPEN) {
         client.ws.send(
@@ -3901,7 +4595,8 @@ export class PhoneSwitchService {
             version,
             binaryUrl,
             downloadUrl: binaryUrl,
-            sha256: sha256 || null
+            sha256: sha256 || null,
+            signature: sig || null
           })
         );
       }

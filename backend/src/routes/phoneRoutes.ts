@@ -3,11 +3,12 @@ import crypto from 'crypto';
 import { execute, query, queryOne } from '../db/connection';
 import { authenticateToken, AuthenticatedRequest, isValidP256UncompressedPublicKey } from '../middleware/authMiddleware';
 import { createRateLimiter } from '../middleware/rateLimit';
-import { phoneSwitchService, hashDeviceToken, verifyDeviceToken } from '../services/phoneSwitchService';
+import { DEVICE_ID_REGEX, phoneSwitchService, hashDeviceToken, verifyDeviceToken } from '../services/phoneSwitchService';
 import { homeAssistantMqttService } from '../services/homeAssistantMqttService';
 import { acousticCalibrationService } from '../services/acousticCalibrationService';
-import { getCachedFirmwareSha256 } from '../services/firmwareCache';
-import { isReservedNumberOrPrefix } from '../services/phoneAllocationService';
+import { getCachedFirmwareSha256, getEffectiveFirmwareSignature } from '../services/firmwareCache';
+import { isReservedNumberOrPrefix, resolveUserByDialedNumber } from '../services/phoneAllocationService';
+import { computePublicKeyFingerprint, verifyEcdsaP256Signature } from '../config/safetyWords';
 
 const router = Router();
 
@@ -34,12 +35,15 @@ function serializeWrappedVmKey(raw: any): string | null {
 // Public Enrollment Endpoint: Called by ESP32-S3 or Simulator during OOBE Setup or boot
 router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
   try {
-    const { deviceId, hardwareProfile, bellFrequencyHz, devicePublicKey } = req.body;
+    const { deviceId, hardwareProfile, bellFrequencyHz, devicePublicKey, signature, timestamp } = req.body;
     if (!deviceId) {
       return res.status(400).json({ error: 'Device ID is required' });
     }
 
     const cleanDeviceId = String(deviceId).trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanDeviceId)) {
+      return res.status(400).json({ error: 'Invalid device ID format' });
+    }
     const ip = req.ip || req.socket.remoteAddress || '127.0.0.1';
     const validPubKey = isValidP256UncompressedPublicKey(devicePublicKey) ? String(devicePublicKey).trim() : null;
 
@@ -57,6 +61,39 @@ router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
       });
     }
 
+    // Also NEVER allow unauthenticated overwrite of an existing unpaired device's pinned public key!
+    let effectivePubKey: string | null = existingPhone?.device_public_key || validPubKey || null;
+    if (existingPhone && !existingPhone.user_id && existingPhone.device_public_key) {
+      if (!validPubKey || validPubKey !== existingPhone.device_public_key) {
+        return res.status(409).json({
+          error: 'Device identity public key mismatch. Perform a 5-second BOOT factory reset or ask an administrator to remove the stale unpaired device.'
+        });
+      }
+
+      const tsNum = Number(timestamp);
+      const popVerified =
+        typeof signature === 'string' &&
+        Number.isFinite(tsNum) &&
+        Math.abs(Date.now() - tsNum) <= 5 * 60 * 1000 &&
+        verifyEcdsaP256Signature(`decatone-enroll-v1:${cleanDeviceId}:${tsNum}`, existingPhone.device_public_key, signature);
+
+      if (!popVerified) {
+        return res.json({
+          isPaired: false,
+          alreadyEnrolled: true,
+          deviceId: cleanDeviceId,
+          deviceKeyFingerprint: computePublicKeyFingerprint(existingPhone.device_public_key),
+          message: 'Device already enrolled. Lift handset to hear active pairing code.'
+        });
+      }
+    } else if (existingPhone && !existingPhone.device_public_key && validPubKey) {
+      await execute(
+        'UPDATE phones SET device_public_key = ?, ip_address = ? WHERE device_id = ? AND device_public_key IS NULL',
+        [validPubKey, ip, cleanDeviceId]
+      );
+      effectivePubKey = validPubKey;
+    }
+
     // Check if there is an active pending enrollment code for this device
     let pending = await queryOne<any>(
       "SELECT * FROM pending_device_enrollments WHERE device_id = ? AND expires_at > datetime('now')",
@@ -70,15 +107,20 @@ router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
 
       await execute('DELETE FROM pending_device_enrollments WHERE device_id = ?', [cleanDeviceId]);
       await execute(
-        `INSERT INTO pending_device_enrollments (device_id, ip_address, pairing_code_word, pairing_code_numeric, pairing_code, expires_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now', '+24 hours'))`,
-        [cleanDeviceId, ip, wordPrefix, numericCode, pairingCode]
+        `INSERT INTO pending_device_enrollments (device_id, ip_address, pairing_code_word, pairing_code_numeric, pairing_code, device_public_key, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))`,
+        [cleanDeviceId, ip, wordPrefix, numericCode, pairingCode, effectivePubKey]
       );
 
       pending = await queryOne<any>('SELECT * FROM pending_device_enrollments WHERE device_id = ?', [cleanDeviceId]);
+    } else if (effectivePubKey && !pending.device_public_key) {
+      await execute('UPDATE pending_device_enrollments SET device_public_key = ? WHERE device_id = ?', [
+        effectivePubKey,
+        cleanDeviceId
+      ]);
     }
 
-    // Ensure phone record exists (and store devicePublicKey if provided)
+    // Ensure phone record exists
     if (!existingPhone) {
       await execute(
         `INSERT INTO phones (device_id, ip_address, hardware_profile, bell_frequency_hz, device_public_key, is_online, last_seen)
@@ -88,11 +130,9 @@ router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
           ip,
           hardwareProfile || 'western_electric_500',
           bellFrequencyHz || 20.0,
-          validPubKey
+          effectivePubKey
         ]
       );
-    } else if (validPubKey) {
-      await execute('UPDATE phones SET device_public_key = ?, ip_address = ? WHERE device_id = ?', [validPubKey, ip, cleanDeviceId]);
     }
 
     return res.json({
@@ -101,7 +141,8 @@ router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
       wordPrefix: pending.pairing_code_word,
       numericCode: pending.pairing_code_numeric,
       pairingCode: pending.pairing_code,
-      expiresAt: pending.expires_at
+      expiresAt: pending.expires_at,
+      deviceKeyFingerprint: effectivePubKey ? computePublicKeyFingerprint(effectivePubKey) : null
     });
   } catch (err: any) {
     console.error('Phone enrollment error:', err);
@@ -144,36 +185,67 @@ router.post('/claim-by-code', claimByCodeLimiter, async (req: AuthenticatedReque
       });
     }
 
-    const cleanDeviceId = pending.device_id;
+    const cleanDeviceId = String(pending.device_id || '').trim().toUpperCase();
     const chosenLabel = String(phoneLabel || label || '').trim() || null;
     const serializedVmKey = serializeWrappedVmKey(wrappedVmKey);
+
+    const existingPhone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [cleanDeviceId]);
+    if (existingPhone?.user_id) {
+      return res.status(409).json({ error: 'This device is already paired to an account' });
+    }
+    if (pending.device_public_key && existingPhone?.device_public_key && pending.device_public_key !== existingPhone.device_public_key) {
+      return res.status(409).json({
+        error: 'Device identity public key changed during enrollment; aborting pairing for security.'
+      });
+    }
+
+    const client = phoneSwitchService.getPhoneClient(cleanDeviceId);
+    if (!client || !client.ws || client.ws.readyState !== 1) {
+      return res.status(409).json({
+        error: 'Device must be powered on and connected before claiming with its pairing code.'
+      });
+    }
+
+    // Atomically consume pending enrollment entry so concurrent claim-by-code requests cannot race
+    const consumeRes = await execute('DELETE FROM pending_device_enrollments WHERE id = ?', [pending.id]);
+    if (consumeRes.changes !== 1) {
+      return res.status(409).json({ error: 'Pairing code was already used. Please request a fresh pairing code on the phone.' });
+    }
 
     // Generate cryptographically random 32-byte per-device auth token & store only its SHA-256 hash
     const deviceToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashDeviceToken(deviceToken);
 
-    const existingPhone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [cleanDeviceId]);
     if (!existingPhone) {
       await execute(
-        `INSERT INTO phones (device_id, user_id, phone_label, device_token_hash, wrapped_vm_key, ip_address, paired_at)
-         VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-        [cleanDeviceId, req.user!.id, chosenLabel || 'Main Phone', tokenHash, serializedVmKey, pending.ip_address || null]
+        `INSERT INTO phones (device_id, user_id, phone_label, device_token_hash, device_public_key, wrapped_vm_key, ip_address, paired_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+        [
+          cleanDeviceId,
+          req.user!.id,
+          chosenLabel || 'Main Phone',
+          tokenHash,
+          pending.device_public_key || null,
+          serializedVmKey,
+          pending.ip_address || null
+        ]
       );
     } else {
-      await execute(
+      const updRes = await execute(
         `UPDATE phones
          SET user_id = ?,
              phone_label = COALESCE(?, phone_label, 'Main Phone'),
              device_token_hash = ?,
-             wrapped_vm_key = COALESCE(?, wrapped_vm_key),
+             device_public_key = COALESCE(device_public_key, ?),
+             wrapped_vm_key = ?,
              paired_at = CURRENT_TIMESTAMP
-         WHERE device_id = ?`,
-        [req.user!.id, chosenLabel, tokenHash, serializedVmKey, cleanDeviceId]
+         WHERE device_id = ? AND user_id IS NULL`,
+        [req.user!.id, chosenLabel, tokenHash, pending.device_public_key || null, serializedVmKey, cleanDeviceId]
       );
+      if (updRes.changes !== 1) {
+        return res.status(409).json({ error: 'This device is already paired to an account' });
+      }
     }
-
-    // Delete consumed pending enrollment entry
-    await execute('DELETE FROM pending_device_enrollments WHERE device_id = ?', [cleanDeviceId]);
 
     const phone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [cleanDeviceId]);
     const user = await queryOne<any>('SELECT id, username, display_name, phone_number FROM users WHERE id = ?', [req.user!.id]);
@@ -190,7 +262,6 @@ router.post('/claim-by-code', claimByCodeLimiter, async (req: AuthenticatedReque
       wrappedVmKey: phone?.wrapped_vm_key || null
     });
 
-    const client = phoneSwitchService.getPhoneClient(cleanDeviceId);
     if (client && user) {
       client.userId = user.id;
       client.phoneNumber = user.phone_number;
@@ -241,18 +312,25 @@ router.post('/claim-by-code', claimByCodeLimiter, async (req: AuthenticatedReque
       homeAssistantMqttService.registerPhoneDiscovery(phone, user).catch(console.error);
     }
 
+    const deviceKeyFingerprint = phone?.device_public_key
+      ? computePublicKeyFingerprint(phone.device_public_key)
+      : null;
+
     return res.json({
       message: 'Telephone paired successfully to your account!',
       devicePublicKey: phone?.device_public_key || null,
+      deviceKeyFingerprint,
       phone: {
         id: phone?.id,
         deviceId: cleanDeviceId,
         phoneLabel: phone?.phone_label || 'Main Phone',
         ringEnabled: phone?.ring_enabled !== 0,
         isOnline: !!phone?.is_online,
-        firmwareVersion: phone?.firmware_version || '1.3.0',
+        firmwareVersion: phone?.firmware_version || '1.4.0',
         hardwareProfile: phone?.hardware_profile || 'western_electric_500',
+        callCodec: phone?.call_codec || 'auto',
         devicePublicKey: phone?.device_public_key || null,
+        deviceKeyFingerprint,
         hasWrappedVmKey: !!phone?.wrapped_vm_key
       }
     });
@@ -333,7 +411,8 @@ router.post(['/calibrate-resonance-wizard', '/:phoneId/calibrate-resonance-wizar
       result
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Calibration sweep failed' });
+    console.error('[Calibration Sweep Error]:', err);
+    return res.status(500).json({ error: 'Calibration sweep failed' });
   }
 });
 
@@ -345,7 +424,7 @@ router.get('/list', async (req: AuthenticatedRequest, res: Response) => {
               audio_profile, sidetone_level, ring_style, ring_cadence_custom, ring_timeout_sec,
               hardware_profile, bell_frequency_hz, intercom_enabled, hook_flash_enabled,
               call_forwarding_enabled, forward_to_number, device_public_key, wrapped_vm_key,
-              is_online, hook_state, call_state, firmware_version, rssi, ip_address, last_seen, paired_at,
+              call_codec, is_online, hook_state, call_state, firmware_version, rssi, ip_address, last_seen, paired_at,
               ota_auto_update_enabled, ota_update_time, ota_update_channel
        FROM phones WHERE user_id = ? ORDER BY id ASC`,
       [req.user!.id]
@@ -370,7 +449,9 @@ router.get('/list', async (req: AuthenticatedRequest, res: Response) => {
         hookFlashEnabled: p.hook_flash_enabled !== 0,
         callForwardingEnabled: p.call_forwarding_enabled === 1,
         forwardToNumber: p.forward_to_number || '',
+        callCodec: p.call_codec || 'auto',
         devicePublicKey: p.device_public_key || null,
+        deviceKeyFingerprint: p.device_public_key ? computePublicKeyFingerprint(p.device_public_key) : null,
         hasWrappedVmKey: !!p.wrapped_vm_key,
         otaAutoUpdateEnabled: p.ota_auto_update_enabled !== 0,
         otaUpdateTime: p.ota_update_time || '03:00',
@@ -378,7 +459,7 @@ router.get('/list', async (req: AuthenticatedRequest, res: Response) => {
         isOnline: !!p.is_online,
         hookState: p.hook_state || 'on_hook',
         callState: p.call_state || 'idle',
-        firmwareVersion: p.firmware_version || '1.3.0',
+        firmwareVersion: p.firmware_version || '1.4.0',
         rssi: p.rssi ?? -50,
         ipAddress: p.ip_address || '',
         lastSeen: p.last_seen,
@@ -423,7 +504,7 @@ router.get(['/:phoneId/diagnostics', '/diagnostics'], async (req: AuthenticatedR
         phoneLabel: phone.phone_label || 'Physical Phone',
         deviceId: phone.device_id,
         hardwareProfile: phone.hardware_profile || 'western_electric_500',
-        firmwareVersion: phone.firmware_version || '1.3.0',
+        firmwareVersion: phone.firmware_version || '1.4.0',
         isOnline: isLive,
         hookState: phone.hook_state || 'on_hook',
         callState: phone.call_state || 'idle',
@@ -481,13 +562,20 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
     }
 
     const cleanDeviceId = String(deviceId).trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanDeviceId)) {
+      return res.status(400).json({ error: 'Invalid device ID format' });
+    }
     const chosenLabel = String(phoneLabel || label || '').trim() || null;
     const serializedVmKey = serializeWrappedVmKey(wrappedVmKey);
 
+    if (!DEVICE_ID_REGEX.test(cleanDeviceId)) {
+      return res.status(400).json({ error: 'Invalid device ID format' });
+    }
     const isAdmin = req.user!.role === 'admin';
+    let pendingRecord: any = null;
     if (!isAdmin) {
       const codeStr = String(pairingCode || '').trim().toUpperCase().replace(/[\s\-_]/g, '');
-      const pending = codeStr
+      pendingRecord = codeStr
         ? await queryOne<any>(
             `SELECT * FROM pending_device_enrollments
              WHERE device_id = ?
@@ -497,14 +585,21 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
             [cleanDeviceId, codeStr]
           )
         : null;
-      if (!pending) {
+      if (!pendingRecord) {
         return res.status(403).json({
           error: 'Direct claiming by Device ID requires the active pairing code or administrator privileges. Use /claim-by-code with your spoken pairing code.'
         });
       }
+    } else {
+      pendingRecord = await queryOne<any>('SELECT * FROM pending_device_enrollments WHERE device_id = ?', [cleanDeviceId]);
     }
 
     let phone = await queryOne<any>('SELECT * FROM phones WHERE device_id = ?', [cleanDeviceId]);
+    if (pendingRecord?.device_public_key && phone?.device_public_key && pendingRecord.device_public_key !== phone.device_public_key) {
+      return res.status(409).json({
+        error: 'Device identity public key changed during enrollment; aborting pairing for security.'
+      });
+    }
 
     let issuedDeviceToken: string | null = null;
     const client = phoneSwitchService.getPhoneClient(cleanDeviceId);
@@ -517,13 +612,14 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
       }
       issuedDeviceToken = crypto.randomBytes(32).toString('hex');
       await execute(
-        `INSERT INTO phones (device_id, user_id, phone_label, device_token_hash, wrapped_vm_key, paired_at)
-         VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+        `INSERT INTO phones (device_id, user_id, phone_label, device_token_hash, device_public_key, wrapped_vm_key, paired_at)
+         VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
         [
           cleanDeviceId,
           req.user!.id,
           chosenLabel || 'Main Phone',
           hashDeviceToken(issuedDeviceToken),
+          pendingRecord?.device_public_key || null,
           serializedVmKey
         ]
       );
@@ -547,13 +643,15 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
          SET user_id = ?,
              phone_label = COALESCE(?, phone_label, 'Main Phone'),
              device_token_hash = COALESCE(?, device_token_hash),
-             wrapped_vm_key = COALESCE(?, wrapped_vm_key),
+             device_public_key = COALESCE(device_public_key, ?),
+             wrapped_vm_key = ?,
              paired_at = CURRENT_TIMESTAMP
          WHERE device_id = ?`,
         [
           req.user!.id,
           chosenLabel,
           issuedDeviceToken ? hashDeviceToken(issuedDeviceToken) : null,
+          pendingRecord?.device_public_key || null,
           serializedVmKey,
           cleanDeviceId
         ]
@@ -596,18 +694,25 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
       homeAssistantMqttService.registerPhoneDiscovery(phone, user).catch(console.error);
     }
 
+    const deviceKeyFingerprint = phone?.device_public_key
+      ? computePublicKeyFingerprint(phone.device_public_key)
+      : null;
+
     return res.json({
       message: 'Phone paired successfully!',
       ...(!client && isAdmin && issuedDeviceToken ? { provisionedOfflineDeviceToken: issuedDeviceToken } : {}),
       devicePublicKey: phone?.device_public_key || null,
+      deviceKeyFingerprint,
       phone: {
         id: phone?.id,
         deviceId: cleanDeviceId,
         phoneLabel: phone?.phone_label || 'Main Phone',
         ringEnabled: phone?.ring_enabled !== 0,
         isOnline: !!phone?.is_online,
-        firmwareVersion: phone?.firmware_version || '1.3.0',
+        firmwareVersion: phone?.firmware_version || '1.4.0',
+        callCodec: phone?.call_codec || 'auto',
         devicePublicKey: phone?.device_public_key || null,
+        deviceKeyFingerprint,
         hasWrappedVmKey: !!phone?.wrapped_vm_key
       }
     });
@@ -621,6 +726,9 @@ router.post('/claim', claimByCodeLimiter, async (req: AuthenticatedRequest, res:
 router.put('/:deviceId/vm-key', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const cleanDeviceId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanDeviceId)) {
+      return res.status(400).json({ error: 'Invalid device ID format' });
+    }
     const { wrappedVmKey } = req.body;
 
     if (!wrappedVmKey) {
@@ -656,17 +764,18 @@ router.post(['/unclaim', '/unclaim/:deviceId'], async (req: AuthenticatedRequest
     const targetDeviceId = req.params.deviceId || req.body.deviceId;
     if (targetDeviceId) {
       const cleanId = String(targetDeviceId).trim().toUpperCase();
-      await execute(
+      if (!DEVICE_ID_REGEX.test(cleanId)) {
+        return res.status(400).json({ error: 'Invalid device ID format' });
+      }
+      const unclaimRes = await execute(
         `UPDATE phones
          SET user_id = NULL, device_token_hash = NULL, wrapped_vm_key = NULL,
              call_forwarding_enabled = 0, forward_to_number = NULL
          WHERE device_id = ? AND user_id = ?`,
         [cleanId, req.user!.id]
       );
-      const client = phoneSwitchService.getPhoneClient(cleanId);
-      if (client && client.userId === req.user!.id) {
-        client.userId = undefined;
-        client.phoneNumber = undefined;
+      if (unclaimRes.changes > 0) {
+        await phoneSwitchService.disconnectDevice(cleanId, 'Phone unpaired by owner', 1000);
       }
     } else {
       const phones = await query<any>('SELECT device_id FROM phones WHERE user_id = ?', [req.user!.id]);
@@ -678,11 +787,7 @@ router.post(['/unclaim', '/unclaim/:deviceId'], async (req: AuthenticatedRequest
         [req.user!.id]
       );
       for (const p of phones) {
-        const client = phoneSwitchService.getPhoneClient(p.device_id);
-        if (client && client.userId === req.user!.id) {
-          client.userId = undefined;
-          client.phoneNumber = undefined;
-        }
+        await phoneSwitchService.disconnectDevice(p.device_id, 'Phone unpaired by owner', 1000);
       }
     }
     return res.json({ message: 'Phone unpaired successfully' });
@@ -758,7 +863,8 @@ router.post('/preferences', async (req: AuthenticatedRequest, res: Response) => 
 
     return res.json({ message: 'Call and DND preferences saved' });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to update preferences' });
+    console.error('[Update Preferences Error]:', err);
+    return res.status(500).json({ error: 'Failed to update preferences' });
   }
 });
 
@@ -796,7 +902,9 @@ router.get(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
       hookFlashEnabled: phone.hook_flash_enabled !== 0,
       callForwardingEnabled: phone.call_forwarding_enabled === 1,
       forwardToNumber: phone.forward_to_number || '',
+      callCodec: phone.call_codec || 'auto',
       devicePublicKey: phone.device_public_key || null,
+      deviceKeyFingerprint: phone.device_public_key ? computePublicKeyFingerprint(phone.device_public_key) : null,
       hasWrappedVmKey: !!phone.wrapped_vm_key,
       otaAutoUpdateEnabled: phone.ota_auto_update_enabled !== 0,
       otaUpdateTime: phone.ota_update_time || '03:00',
@@ -835,6 +943,7 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
       hookFlashEnabled,
       callForwardingEnabled,
       forwardToNumber,
+      callCodec,
       otaAutoUpdateEnabled,
       otaUpdateTime,
       otaUpdateChannel
@@ -853,8 +962,8 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
 
     if (forwardToNumber !== undefined && forwardToNumber !== null && String(forwardToNumber).trim() !== '') {
       const cleanFwd = String(forwardToNumber).trim();
-      if (!/^\d+$/.test(cleanFwd) || cleanFwd === req.user!.phone_number || ['911', '112', '999', '000', '9911'].includes(cleanFwd)) {
-        return res.status(400).json({ error: 'Invalid call forwarding target extension' });
+      if (!/^\d+$/.test(cleanFwd) || cleanFwd === req.user!.phone_number || isReservedNumberOrPrefix(cleanFwd)) {
+        return res.status(400).json({ error: 'Invalid or reserved call forwarding target extension' });
       }
     }
 
@@ -910,6 +1019,9 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
     const newOtaChannel = ['stable', 'beta', 'alpha'].includes(String(otaUpdateChannel))
       ? String(otaUpdateChannel)
       : (phone.ota_update_channel || 'stable');
+    const newCallCodec = ['auto', 'ima_adpcm', 'pcm16', 'opus'].includes(String(callCodec))
+      ? String(callCodec)
+      : (phone.call_codec || 'auto');
 
     await execute(
       `UPDATE phones SET
@@ -928,6 +1040,7 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
         hook_flash_enabled = ?,
         call_forwarding_enabled = ?,
         forward_to_number = ?,
+        call_codec = ?,
         ota_auto_update_enabled = ?,
         ota_update_time = ?,
         ota_update_channel = ?
@@ -948,6 +1061,7 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
         newHookFlash,
         newCallFwdEnabled,
         newForwardTo,
+        newCallCodec,
         newOtaEnabled,
         newOtaTime,
         newOtaChannel,
@@ -967,6 +1081,7 @@ router.put(['/settings', '/settings/:deviceId'], async (req: AuthenticatedReques
       hardwareProfile: newHardwareProfile,
       intercomEnabled: newIntercom === 1,
       hookFlashEnabled: newHookFlash === 1,
+      callCodec: newCallCodec,
       wrappedVmKey: phone.wrapped_vm_key || null
     });
 
@@ -1067,26 +1182,30 @@ router.post(['/ota-update', '/ota-update/:deviceId'], async (req: AuthenticatedR
 
     const versionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
     const binUrlRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_binary_url"');
+    const sigRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
 
-    const firmwareVersion = versionRow?.value || '1.3.0';
+    const firmwareVersion = versionRow?.value || '1.4.0';
     const binaryUrl = binUrlRow?.value || '/api/firmware/download/latest';
     const sha256 = await getCachedFirmwareSha256();
     if (!sha256) {
       return res.status(404).json({ error: 'No verified firmware binary available on the server.' });
     }
+    const signature = getEffectiveFirmwareSignature(firmwareVersion, sha256, sigRow?.value);
 
     phoneSwitchService.sendToDevice(phone.device_id, {
       type: 'ota_available',
       version: firmwareVersion,
       binaryUrl,
       downloadUrl: binaryUrl,
-      sha256
+      sha256,
+      signature
     });
 
     return res.json({
       message: `OTA update signal dispatched to ${phone.phone_label || phone.device_id}! Flashing v${firmwareVersion}...`,
       version: firmwareVersion,
-      sha256
+      sha256,
+      signature
     });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to trigger manual OTA update' });
@@ -1113,7 +1232,7 @@ router.get('/speed-dials', async (req: AuthenticatedRequest, res: Response) => {
 
 router.put('/speed-dials', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { slotDigit, targetPhoneNumber, label, targetUserId } = req.body;
+    const { slotDigit, targetPhoneNumber, label } = req.body;
     const digit = parseInt(slotDigit, 10);
 
     if (isNaN(digit) || digit < 1 || digit > 9) {
@@ -1129,11 +1248,11 @@ router.put('/speed-dials', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ error: 'Emergency numbers cannot be assigned to speed dial' });
     }
 
-    let resolvedTargetUserId = targetUserId || null;
-    if (!resolvedTargetUserId) {
-      const targetUser = await queryOne<{ id: number }>('SELECT id FROM users WHERE phone_number = ?', [cleanTarget]);
-      if (targetUser) resolvedTargetUserId = targetUser.id;
-    }
+    const caller = await queryOne<{ area_code: string | null }>('SELECT area_code FROM users WHERE id = ?', [
+      req.user!.id
+    ]);
+    const resolved = await resolveUserByDialedNumber(cleanTarget, caller?.area_code);
+    const resolvedTargetUserId = resolved.user ? resolved.user.id : null;
 
     await execute(
       `INSERT OR REPLACE INTO speed_dials (user_id, slot_digit, target_user_id, target_phone_number, label)

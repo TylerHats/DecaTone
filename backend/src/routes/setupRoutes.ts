@@ -20,6 +20,8 @@ const setupRateLimiter = createRateLimiter({
   message: 'Too many setup initialization attempts. Please wait 15 minutes.'
 });
 
+let setupInitializing = false;
+
 const setupTtsLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 30,
@@ -105,6 +107,10 @@ router.post('/tts/preview', setupTtsLimiter, async (req: Request, res: Response)
 
 // Initialize system with first Master Admin account, dial plan, TTS choice, TLS mode, and E2EE + Recovery key bundles
 router.post('/initialize', setupRateLimiter, async (req: Request, res: Response) => {
+  if (setupInitializing) {
+    return res.status(409).json({ error: 'System initialization is already in progress' });
+  }
+  setupInitializing = true;
   try {
     if (await isSystemInitialized()) {
       return res.status(400).json({ error: 'System is already initialized' });
@@ -196,8 +202,8 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['phone_number_max_length', String(maxLen)]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['number_assignment_mode', validMode]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['allow_user_number_choice', validMode === 'user_choice' ? 'true' : 'false']);
-    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['installed_version', '1.3.0']);
-    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_version', '1.3.0']);
+    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['installed_version', '1.4.0']);
+    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_version', '1.4.0']);
 
     if (ttsEngine || ttsVoice) {
       try {
@@ -241,28 +247,41 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     const cleanUsername = String(username).trim().toLowerCase();
     const cleanDisplayName = displayName?.trim() || 'System Administrator';
 
-    const result = await execute(
-      `INSERT INTO users (
-        username, password_hash, display_name, phone_number, role, is_disabled,
-        key_salt, encryption_public_key, encrypted_private_key,
-        recovery_encrypted_private_key, recovery_key_salt,
-        token_version, terms_accepted_at, terms_version, e911_acknowledged_at
-      ) VALUES (?, ?, ?, ?, 'admin', 0, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)`,
-      [
-        cleanUsername,
-        passwordHash,
-        cleanDisplayName,
-        initialExt,
-        keySalt,
-        encryptionPublicKey,
-        encryptedPrivateKey,
-        recoveryEncPrivKey,
-        recoverySalt,
-        agreedToTerms === false ? null : termsVersion
-      ]
-    );
-
-    const userId = result.lastID;
+    await execute('BEGIN IMMEDIATE');
+    let userId = 0;
+    try {
+      if (await isSystemInitialized()) {
+        await execute('ROLLBACK');
+        return res.status(400).json({ error: 'System is already initialized' });
+      }
+      const result = await execute(
+        `INSERT INTO users (
+          username, password_hash, display_name, phone_number, role, is_disabled,
+          key_salt, encryption_public_key, encrypted_private_key,
+          recovery_encrypted_private_key, recovery_key_salt,
+          token_version, terms_accepted_at, terms_version, e911_acknowledged_at
+        ) VALUES (?, ?, ?, ?, 'admin', 0, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)`,
+        [
+          cleanUsername,
+          passwordHash,
+          cleanDisplayName,
+          initialExt,
+          keySalt,
+          encryptionPublicKey,
+          encryptedPrivateKey,
+          recoveryEncPrivKey,
+          recoverySalt,
+          agreedToTerms === false ? null : termsVersion
+        ]
+      );
+      userId = result.lastID;
+      await execute('COMMIT');
+    } catch (txErr) {
+      try {
+        await execute('ROLLBACK');
+      } catch {}
+      throw txErr;
+    }
     const token = signUserJwt({
       id: userId,
       username: cleanUsername,
@@ -299,7 +318,9 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     });
   } catch (err: any) {
     console.error('[Setup] Initialize error:', err);
-    return res.status(500).json({ error: err.message || 'Setup initialization failed' });
+    return res.status(500).json({ error: 'Setup initialization failed' });
+  } finally {
+    setupInitializing = false;
   }
 });
 

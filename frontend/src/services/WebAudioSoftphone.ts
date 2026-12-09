@@ -11,11 +11,35 @@
 
 import {
   bytesToBase64,
+  CALL_CODEC_IMA_ADPCM,
+  CALL_CODEC_OPUS,
+  CALL_CODEC_PCM16,
   CallE2eeSession,
+  checkOrPinPeerIdentity,
+  computePublicKeyFingerprint,
   decryptVoicemailPayload,
+  forceRepinPeerIdentity,
+  getPinnedPeerIdentity,
+  PublicKeyFingerprint,
+  SAFETY_WORDS,
   signEphemeralKey,
-  verifyPeerEphemeralKey
+  verifyPeerEphemeralKey,
+  VoicemailStreamDecryptor
 } from './e2eeCrypto';
+import { decodeImaAdpcmBlock, encodeImaAdpcmBlock, ImaAdpcmEncoderState } from './imaAdpcm';
+
+export type CallCodecType = 'auto' | 'pcm16' | 'ima_adpcm' | 'opus';
+
+export interface TofuAlertInfo {
+  callId: string;
+  peerDeviceId: string;
+  sourceDeviceId?: string;
+  oldFingerprint: PublicKeyFingerprint | null;
+  newFingerprint: PublicKeyFingerprint | null;
+  peerEphemeralPubKey: string;
+  peerIdentityPublicKey: string;
+  peerUserId?: number;
+}
 
 export type SoftphoneCallState =
   | 'idle'
@@ -45,11 +69,14 @@ export interface SoftphoneEvents {
     isSystemLine?: boolean;
     isVoicemail?: boolean;
     callId?: string;
+    negotiatedCodec?: CallCodecType;
   }) => void;
   onCallEnded?: (reason?: string) => void;
   onError?: (err: string) => void;
   onE2eeEstablished?: (safetyCode: string | null, mode?: SoftphoneSecurityMode) => void;
   onMuteChange?: (muted: boolean) => void;
+  onTofuAlert?: (alert: TofuAlertInfo | null) => void;
+  onCodecChange?: (codec: CallCodecType) => void;
 }
 
 interface VmStreamAssembly {
@@ -58,6 +85,14 @@ interface VmStreamAssembly {
   iv: string;
   tag: string;
   totalBytes: number;
+  chunkedV2: boolean;
+  streamDone?: boolean;
+  decryptor?: VoicemailStreamDecryptor;
+  headerStripped?: boolean;
+  headerDiscardRemaining?: number;
+  remainderByte?: number | null;
+  useWorklet?: boolean;
+  queue?: Promise<void>;
   chunks: Map<number, Uint8Array>;
   maxSeq: number;
 }
@@ -128,6 +163,7 @@ export class WebAudioSoftphone {
   private playbackWorkletLoading: Promise<boolean> | null = null;
 
   private ws: WebSocket | null = null;
+  private connectPromise: Promise<WebSocket> | null = null;
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private dialTimeouts: ReturnType<typeof setTimeout>[] = [];
   private idleResetTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -139,6 +175,7 @@ export class WebAudioSoftphone {
   private subscribers = new Set<SoftphoneEvents>();
 
   private deviceId: string = '';
+  private connectedUserId: number | null = null;
   private currentCallId: string = '';
   private nextPlayTime: number = 0;
   private isMuted: boolean = false;
@@ -151,8 +188,30 @@ export class WebAudioSoftphone {
   private e2eeInitPromise: Promise<void> | null = null;
   private e2eeSafetyCode: string | null = null;
   private securityMode: SoftphoneSecurityMode = 'none';
-  private peerTrustByDevice = new Map<string, 'verified' | 'unverified' | 'mismatch'>();
+  private peerTrustByDevice = new Map<string, 'verified' | 'unverified' | 'tofu_pending' | 'mismatch'>();
+  private verifiedPeers = new Map<string, { ephPub: string; identityPublicKey: string | null; userId?: number }>();
+  private pendingMediaKeys = new Map<string, any>();
+  private activeTofuAlert: TofuAlertInfo | null = null;
   private vmStreamState: VmStreamAssembly | null = null;
+
+  // Codec negotiation & compression state
+  private preferredCodec: CallCodecType = (() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('decatone_preferred_codec') : null;
+      if (saved === 'pcm16' || saved === 'ima_adpcm' || saved === 'opus' || saved === 'auto') {
+        return saved;
+      }
+    } catch {}
+    return 'auto';
+  })();
+  private activeCodec: CallCodecType = 'pcm16';
+  private opusSupported: boolean = false;
+  private opusProbePromise: Promise<boolean> | null = null;
+  private imaAdpcmState: ImaAdpcmEncoderState = { stepIndex: 0 };
+  private opusEncoder: any = null;
+  private opusDecodersBySlot = new Map<number, any>();
+  private txOpusTimestampUs: number = 0;
+  private rxOpusTimestamps = new Map<number, number>();
 
   // Audio DSP Settings (mirrors ESP32 audio_manager)
   private activeProfile: AudioProfileType = 'vintage_pots';
@@ -224,9 +283,46 @@ export class WebAudioSoftphone {
     isSystemLine?: boolean;
     isVoicemail?: boolean;
     callId?: string;
+    negotiatedCodec?: CallCodecType;
   }) {
     this.events.onCallConnected?.(info);
     this.subscribers.forEach((s) => s.onCallConnected?.(info));
+  }
+
+  private emitTofuAlert(alert: TofuAlertInfo | null) {
+    this.activeTofuAlert = alert;
+    this.events.onTofuAlert?.(alert);
+    this.subscribers.forEach((s) => s.onTofuAlert?.(alert));
+  }
+
+  private emitCodecChange(codec: CallCodecType) {
+    this.activeCodec = codec;
+    this.events.onCodecChange?.(codec);
+    this.subscribers.forEach((s) => s.onCodecChange?.(codec));
+  }
+
+  public getTofuAlert(): TofuAlertInfo | null {
+    return this.activeTofuAlert;
+  }
+
+  public getPreferredCodec(): CallCodecType {
+    return this.preferredCodec;
+  }
+
+  public getActiveCodec(): CallCodecType {
+    return this.activeCodec;
+  }
+
+  public setPreferredCodec(codec: CallCodecType) {
+    this.preferredCodec = codec;
+    try {
+      window.localStorage.setItem('decatone_preferred_codec', codec);
+    } catch {}
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'update_codec_preference', preferredCodec: codec }));
+      } catch {}
+    }
   }
 
   private emitCallEnded(reason?: string) {
@@ -499,24 +595,176 @@ export class WebAudioSoftphone {
     }
     let hasUnverified = false;
     for (const trust of this.peerTrustByDevice.values()) {
-      if (trust === 'mismatch') return 'e2ee_mismatch';
+      if (trust === 'mismatch' || trust === 'tofu_pending') return 'e2ee_mismatch';
       if (trust === 'unverified') hasUnverified = true;
     }
     return hasUnverified ? 'e2ee_unverified' : 'e2ee_verified';
+  }
+
+  private async probeOpusSupport(): Promise<boolean> {
+    if (this.opusProbePromise) return this.opusProbePromise;
+    this.opusProbePromise = (async () => {
+      try {
+        const g = globalThis as any;
+        if (typeof g.AudioEncoder !== 'function' || typeof g.AudioDecoder !== 'function') {
+          this.opusSupported = false;
+          return false;
+        }
+        const encSup = await g.AudioEncoder.isConfigSupported({
+          codec: 'opus',
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          bitrate: 24000
+        });
+        const decSup = await g.AudioDecoder.isConfigSupported({
+          codec: 'opus',
+          sampleRate: 16000,
+          numberOfChannels: 1
+        });
+        this.opusSupported = Boolean(encSup?.supported && decSup?.supported);
+        return this.opusSupported;
+      } catch {
+        this.opusSupported = false;
+        return false;
+      }
+    })();
+    return this.opusProbePromise;
+  }
+
+  private cleanupOpusCodecs() {
+    if (this.opusEncoder) {
+      try {
+        this.opusEncoder.close();
+      } catch {}
+      this.opusEncoder = null;
+    }
+    for (const dec of this.opusDecodersBySlot.values()) {
+      try {
+        dec.close();
+      } catch {}
+    }
+    this.opusDecodersBySlot.clear();
+    this.txOpusTimestampUs = 0;
+    this.rxOpusTimestamps.clear();
+  }
+
+  private initOpusEncoder() {
+    if (!this.opusSupported || this.opusEncoder) return;
+    try {
+      const g = globalThis as any;
+      this.opusEncoder = new g.AudioEncoder({
+        output: (chunk: any) => {
+          if (!this.e2eeSession?.isReady() || !this.ws || this.ws.readyState !== WebSocket.OPEN || this.isMuted) {
+            return;
+          }
+          const buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          void this.e2eeSession
+            .encryptCodecFrame(buf, CALL_CODEC_OPUS)
+            .then((encFrame) => {
+              if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
+                this.ws.send(encFrame.buffer);
+              }
+            })
+            .catch(() => {});
+        },
+        error: () => {
+          if (this.opusEncoder) {
+            try { this.opusEncoder.close(); } catch {}
+            this.opusEncoder = null;
+          }
+          if (this.activeCodec === 'opus') {
+            this.emitCodecChange('ima_adpcm');
+          }
+        }
+      });
+      this.opusEncoder.configure({
+        codec: 'opus',
+        sampleRate: 16000,
+        numberOfChannels: 1,
+        bitrate: 24000
+      });
+    } catch {
+      this.opusEncoder = null;
+    }
+  }
+
+  private decodeOpusSlotFrame(slot: number, payload: Uint8Array) {
+    if (!this.opusSupported) return;
+    const g = globalThis as any;
+    let dec = this.opusDecodersBySlot.get(slot);
+    if (!dec) {
+      try {
+        dec = new g.AudioDecoder({
+          output: (audioData: any) => {
+            try {
+              const frames = audioData.numberOfFrames || 0;
+              if (frames > 0) {
+                const f32 = new Float32Array(frames);
+                audioData.copyTo(f32, { planeIndex: 0, format: 'f32-planar' });
+                const pcm16 = new Int16Array(frames);
+                for (let i = 0; i < frames; i++) {
+                  const s = Math.max(-1, Math.min(1, f32[i]));
+                  pcm16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+                }
+                this.playSlotInt16(slot, pcm16);
+              }
+            } catch {
+              // Ignore malformed decoded frame
+            } finally {
+              audioData.close();
+            }
+          },
+          error: () => {
+            const failed = this.opusDecodersBySlot.get(slot);
+            if (failed) {
+              try { failed.close(); } catch {}
+              this.opusDecodersBySlot.delete(slot);
+            }
+          }
+        });
+        dec.configure({ codec: 'opus', sampleRate: 16000, numberOfChannels: 1 });
+        this.opusDecodersBySlot.set(slot, dec);
+      } catch {
+        return;
+      }
+    }
+    try {
+      const ts = this.rxOpusTimestamps.get(slot) || 0;
+      const chunk = new g.EncodedAudioChunk({
+        type: 'key',
+        timestamp: ts,
+        data: payload
+      });
+      this.rxOpusTimestamps.set(slot, ts + 16000);
+      dec.decode(chunk);
+    } catch {
+      // Ignore corrupt opus chunk
+    }
   }
 
   /**
    * Connects signaling and audio WebSocket to DecaTone switchboard via HttpOnly session cookie
    */
   public connectSocket(userId?: number): Promise<WebSocket> {
-    return new Promise((resolve, reject) => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        return resolve(this.ws);
-      }
+    if (userId !== undefined && this.connectedUserId !== null && this.connectedUserId !== userId) {
+      this.destroy();
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve(this.ws);
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
+    this.connectPromise = new Promise<WebSocket>((resolve, reject) => {
+      let settled = false;
       this.clearHeartbeat();
       if (!this.deviceId) {
         this.deviceId = `WEB-${userId || 'CLIENT'}-${Math.floor(1000 + Math.random() * 9000)}`;
+      }
+      if (userId !== undefined) {
+        this.connectedUserId = userId;
       }
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -525,28 +773,52 @@ export class WebAudioSoftphone {
 
       socket.binaryType = 'arraybuffer';
 
-      socket.onopen = () => {
-        socket.send(
-          JSON.stringify({
-            type: 'web_client_init',
-            deviceId: this.deviceId,
-            userId
-          })
-        );
-        this.ws = socket;
-
-        this.clearHeartbeat();
-        this.heartbeatInterval = setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            try {
-              this.ws.send(JSON.stringify({ type: 'heartbeat', deviceId: this.deviceId }));
-            } catch {
-              // Ignore transient send errors
+      socket.onopen = async () => {
+        try {
+          const hasOpus = await this.probeOpusSupport().catch(() => false);
+          const supportedCodecs = hasOpus ? ['opus', 'ima_adpcm', 'pcm16'] : ['ima_adpcm', 'pcm16'];
+          if (socket.readyState !== WebSocket.OPEN) {
+            if (!settled) {
+              settled = true;
+              this.connectPromise = null;
+              reject(new Error('WebSocket closed during initialization'));
             }
+            return;
           }
-        }, 20000);
+          socket.send(
+            JSON.stringify({
+              type: 'web_client_init',
+              deviceId: this.deviceId,
+              userId,
+              supportedCodecs,
+              preferredCodec: this.preferredCodec
+            })
+          );
+          this.ws = socket;
 
-        resolve(socket);
+          this.clearHeartbeat();
+          this.heartbeatInterval = setInterval(() => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+              try {
+                this.ws.send(JSON.stringify({ type: 'heartbeat', deviceId: this.deviceId }));
+              } catch {
+                // Ignore transient send errors
+              }
+            }
+          }, 20000);
+
+          if (!settled) {
+            settled = true;
+            this.connectPromise = null;
+            resolve(socket);
+          }
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            this.connectPromise = null;
+            reject(err);
+          }
+        }
       };
 
       socket.onmessage = (event) => {
@@ -565,16 +837,30 @@ export class WebAudioSoftphone {
       socket.onerror = (err) => {
         console.error('[WebSoftphone] WebSocket error:', err);
         this.clearHeartbeat();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          this.connectPromise = null;
+          reject(err);
+        }
       };
 
       socket.onclose = () => {
         this.clearHeartbeat();
+        if (!settled) {
+          settled = true;
+          this.connectPromise = null;
+          reject(new Error('WebSocket closed before connecting'));
+        }
         if (this.ws === socket) {
           this.ws = null;
+          if (this.callState !== 'idle' && this.callState !== 'ended') {
+            this.endCall('disconnected', true);
+          }
         }
       };
     });
+
+    return this.connectPromise;
   }
 
   private async handleBinaryFrame(bytes: Uint8Array): Promise<void> {
@@ -584,16 +870,134 @@ export class WebAudioSoftphone {
     if (frameType === 0x00) {
       // Server system audio (16kHz 16-bit signed LE mono PCM)
       this.playPcmPacket(bytes.subarray(1));
-    } else if (frameType === 0x01 || frameType === 0x04) {
-      // E2EE encrypted peer/group audio ([0x01][keyId][iv][tag][ct] or [0x04][slot][keyId][iv][tag][ct])
+    } else if (frameType === 0x01 || frameType === 0x04 || frameType === 0x05 || frameType === 0x06) {
+      // E2EE encrypted peer/group audio (legacy 0x01/0x04 or codec-tagged 0x05/0x06)
       if (this.e2eeSession) {
-        const res = await this.e2eeSession.decryptPcmFrameWithSlot(bytes);
-        if (res && res.pcm.length > 0) {
-          this.playSlotInt16(res.senderSlot, res.pcm);
+        const res = await this.e2eeSession.decryptAudioFrameWithSlot(bytes);
+        if (res && res.payload.length > 0) {
+          if (res.codecId === CALL_CODEC_IMA_ADPCM) {
+            const pcm16 = decodeImaAdpcmBlock(res.payload);
+            if (pcm16.length > 0) {
+              this.playSlotInt16(res.senderSlot, pcm16);
+            }
+          } else if (res.codecId === CALL_CODEC_OPUS) {
+            this.decodeOpusSlotFrame(res.senderSlot, res.payload);
+          } else {
+            this.playPcmPacket(res.payload, res.senderSlot);
+          }
         }
       }
     } else if (frameType === 0x03 && bytes.length >= 8) {
       await this.handleChunkedVoicemailFrame(bytes);
+    }
+  }
+
+  private sendVoicemailChunkAck(vmId: number, seq: number) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'voicemail_chunk_ack', deviceId: this.deviceId, vmId, seq }));
+      } catch {}
+    }
+  }
+
+  private emitVoicemailPlainChunk(stream: VmStreamAssembly, plain: Uint8Array, isFinalChunk: boolean) {
+    let bytes = plain;
+    if (!stream.headerStripped) {
+      if (stream.headerDiscardRemaining === undefined) {
+        if (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+          stream.headerDiscardRemaining = 44;
+        } else {
+          stream.headerDiscardRemaining = 0;
+          stream.headerStripped = true;
+        }
+      }
+      if (!stream.headerStripped && stream.headerDiscardRemaining! > 0) {
+        if (bytes.length <= stream.headerDiscardRemaining!) {
+          stream.headerDiscardRemaining! -= bytes.length;
+          if (stream.headerDiscardRemaining === 0) stream.headerStripped = true;
+          if (isFinalChunk) {
+            if (stream.useWorklet && this.playbackWorkletNode) {
+              this.playbackWorkletNode.port.postMessage({ type: 'vm_end', vmId: stream.vmId });
+            } else {
+              const ctx = this.initAudioContext();
+              const delayMs = Math.max(150, (this.nextPlayTime - ctx.currentTime) * 1000 + 120);
+              this.fallbackVmTimer = setTimeout(() => {
+                this.fallbackVmTimer = null;
+                this.sendVoicemailPlaybackDone(stream.vmId);
+              }, delayMs);
+            }
+          }
+          return;
+        }
+        bytes = bytes.subarray(stream.headerDiscardRemaining!);
+        stream.headerDiscardRemaining = 0;
+        stream.headerStripped = true;
+      }
+    }
+
+    if (stream.remainderByte !== null && stream.remainderByte !== undefined && bytes.length > 0) {
+      const merged = new Uint8Array(1 + bytes.length);
+      merged[0] = stream.remainderByte;
+      merged.set(bytes, 1);
+      bytes = merged;
+      stream.remainderByte = null;
+    }
+
+    if (bytes.length % 2 === 1) {
+      stream.remainderByte = bytes[bytes.length - 1];
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+
+    const sampleCount = Math.floor(bytes.length / 2);
+    if (sampleCount > 0) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+      const f32 = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        f32[i] = dv.getInt16(i * 2, true) / 32768.0;
+      }
+
+      if (stream.useWorklet && this.playbackWorkletNode) {
+        const CHUNK_SAMPLES = 4096;
+        for (let off = 0; off < f32.length; off += CHUNK_SAMPLES) {
+          const slice = new Float32Array(f32.subarray(off, Math.min(f32.length, off + CHUNK_SAMPLES)));
+          this.playbackWorkletNode.port.postMessage(
+            { type: 'vm_chunk', vmId: stream.vmId, samples: slice, isLast: false },
+            [slice.buffer]
+          );
+        }
+      } else {
+        const ctx = this.initAudioContext();
+        const audioBuffer = ctx.createBuffer(1, sampleCount, 16000);
+        audioBuffer.getChannelData(0).set(f32);
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(this.playbackInputGain || ctx.destination);
+        const startAt = Math.max(ctx.currentTime + 0.02, this.nextPlayTime);
+        src.start(startAt);
+        this.nextPlayTime = startAt + audioBuffer.duration;
+        src.onended = () => {
+          this.fallbackVmSources = this.fallbackVmSources.filter((s) => s !== src);
+          try {
+            src.disconnect();
+          } catch {
+            // Ignore
+          }
+        };
+        this.fallbackVmSources.push(src);
+      }
+    }
+
+    if (isFinalChunk) {
+      if (stream.useWorklet && this.playbackWorkletNode) {
+        this.playbackWorkletNode.port.postMessage({ type: 'vm_end', vmId: stream.vmId });
+      } else {
+        const ctx = this.initAudioContext();
+        const delayMs = Math.max(150, (this.nextPlayTime - ctx.currentTime) * 1000 + 120);
+        this.fallbackVmTimer = setTimeout(() => {
+          this.fallbackVmTimer = null;
+          this.sendVoicemailPlaybackDone(stream.vmId);
+        }, delayMs);
+      }
     }
   }
 
@@ -602,19 +1006,61 @@ export class WebAudioSoftphone {
     const vmId = view.getUint32(1, false);
     const seq = view.getUint16(5, false);
     const flags = bytes[7];
-    const chunkPayload = bytes.subarray(8);
+    const isLast = (flags & 0x01) !== 0;
+    const isChunkedV2 = (flags & 0x02) !== 0;
+    const chunkPayload = new Uint8Array(bytes.subarray(8));
 
     const stream = this.vmStreamState;
     if (!stream || stream.vmId !== vmId) {
       return;
     }
 
-    stream.chunks.set(seq, new Uint8Array(chunkPayload));
+    if (isChunkedV2 || stream.chunkedV2) {
+      stream.queue = (stream.queue || Promise.resolve()).then(async () => {
+        if (this.vmStreamState !== stream || !stream.decryptor) return;
+        if (stream.streamDone) {
+          this.sendVoicemailChunkAck(vmId, seq);
+          return;
+        }
+        try {
+          const { plainChunks, done } = await stream.decryptor.pushBytes(chunkPayload);
+          if (isLast && !done) {
+            throw new Error('Truncated DTVM2 voicemail stream received.');
+          }
+          for (let idx = 0; idx < plainChunks.length; idx++) {
+            const isVeryLast = done && idx === plainChunks.length - 1;
+            this.emitVoicemailPlainChunk(stream, plainChunks[idx], isVeryLast);
+          }
+          if (done && plainChunks.length === 0) {
+            this.emitVoicemailPlainChunk(stream, new Uint8Array(0), true);
+          }
+          this.sendVoicemailChunkAck(vmId, seq);
+          if (done) {
+            stream.streamDone = true;
+            stream.decryptor.destroy();
+            if (this.vmStreamState === stream) {
+              this.vmStreamState = null;
+            }
+          }
+        } catch (err: any) {
+          stream.decryptor?.destroy();
+          if (this.vmStreamState === stream) {
+            this.vmStreamState = null;
+          }
+          this.emitError(err?.message || 'Unable to decrypt streaming Zero-Access voicemail.');
+          this.sendVoicemailPlaybackDone(vmId);
+        }
+      });
+      await stream.queue;
+      return;
+    }
+
+    stream.chunks.set(seq, chunkPayload);
     if (seq > stream.maxSeq) {
       stream.maxSeq = seq;
     }
 
-    if ((flags & 0x01) === 0) {
+    if (!isLast) {
       return;
     }
 
@@ -646,7 +1092,7 @@ export class WebAudioSoftphone {
         ephemeralPublicKey: stream.ephemeralPublicKey,
         iv: stream.iv,
         tag: stream.tag,
-        ciphertextBase64: bytesToBase64(assembled)
+        ciphertextBytes: assembled
       });
       await this.playDecryptedVoicemailWav(vmId, new Uint8Array(wavBuffer));
     } catch (err: any) {
@@ -707,6 +1153,14 @@ export class WebAudioSoftphone {
     const startAt = Math.max(ctx.currentTime + 0.02, this.nextPlayTime);
     src.start(startAt);
     this.nextPlayTime = startAt + audioBuffer.duration;
+    src.onended = () => {
+      this.fallbackVmSources = this.fallbackVmSources.filter((s) => s !== src);
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
     this.fallbackVmSources.push(src);
 
     const delayMs = Math.max(150, (this.nextPlayTime - ctx.currentTime) * 1000 + 120);
@@ -725,6 +1179,17 @@ export class WebAudioSoftphone {
         this.isSystemLine = false;
         this.isLoopback = false;
         this.peerTrustByDevice.clear();
+        this.verifiedPeers.clear();
+        this.pendingMediaKeys.clear();
+        this.emitTofuAlert(null);
+        this.imaAdpcmState = { stepIndex: 0 };
+        this.cleanupOpusCodecs();
+
+        const negotiatedCodec: CallCodecType =
+          msg.negotiatedCodec === 'ima_adpcm' || msg.negotiatedCodec === 'opus' || msg.negotiatedCodec === 'pcm16'
+            ? msg.negotiatedCodec
+            : 'pcm16';
+        this.emitCodecChange(negotiatedCodec);
 
         const remoteNumber = String(msg.calleeNumber || msg.callerNumber || 'Remote Line');
         const remoteName = msg.calleeName || msg.callerName;
@@ -738,7 +1203,8 @@ export class WebAudioSoftphone {
             number: remoteNumber,
             name: remoteName,
             isVoicemail: true,
-            callId: this.currentCallId
+            callId: this.currentCallId,
+            negotiatedCodec: 'pcm16'
           });
           this.emitE2eeEstablished(null, 'voicemail');
         } else if (msg.isSystemLine) {
@@ -751,7 +1217,8 @@ export class WebAudioSoftphone {
             number: remoteNumber,
             name: remoteName,
             isSystemLine: true,
-            callId: this.currentCallId
+            callId: this.currentCallId,
+            negotiatedCodec: 'pcm16'
           });
           this.emitE2eeEstablished(null, 'system');
         } else {
@@ -761,20 +1228,36 @@ export class WebAudioSoftphone {
             number: remoteNumber,
             name: remoteName,
             isSystemLine: false,
-            callId: this.currentCallId
+            callId: this.currentCallId,
+            negotiatedCodec
           });
           this.emitE2eeEstablished(null, 'negotiating');
 
-          const session = new CallE2eeSession(this.currentCallId, !!msg.isKeyLeader);
+          if (negotiatedCodec === 'opus') {
+            this.initOpusEncoder();
+          }
+
+          const myCallId = this.currentCallId;
+          const session = new CallE2eeSession(myCallId, !!msg.isKeyLeader);
           const initTask = session.init().then(async () => {
+            if (
+              this.currentCallId !== myCallId ||
+              (this.callState !== 'connected' && this.callState !== 'parked')
+            ) {
+              session.destroy();
+              return;
+            }
             this.e2eeSession = session;
             const ephPubB64 = session.getPublicKeyBase64();
-            const sigPayload = await signEphemeralKey(this.currentCallId, ephPubB64).catch(() => null);
+            const sigPayload = await signEphemeralKey(myCallId, ephPubB64).catch(() => null);
+            if (this.currentCallId !== myCallId) {
+              return;
+            }
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
               this.ws.send(
                 JSON.stringify({
                   type: 'e2ee_pub',
-                  callId: this.currentCallId,
+                  callId: myCallId,
                   deviceId: this.deviceId,
                   publicKey: ephPubB64,
                   ...(sigPayload
@@ -803,8 +1286,22 @@ export class WebAudioSoftphone {
         }
         const peerDeviceId = String(msg.peerDeviceId || msg.deviceId || '');
         if (!this.e2eeSession || !msg.publicKey || !peerDeviceId || peerDeviceId === this.deviceId) break;
+        if (msg.callId && String(msg.callId) !== this.currentCallId) break;
 
         const targetCallId = String(msg.callId || this.currentCallId);
+        const existingPin = getPinnedPeerIdentity(peerDeviceId);
+        if (
+          (msg.legacyUnsigned || !msg.signature || !msg.identityPublicKey) &&
+          (msg.expectedIdentityPublicKey || existingPin)
+        ) {
+          this.peerTrustByDevice.set(peerDeviceId, 'mismatch');
+          this.verifiedPeers.delete(peerDeviceId);
+          this.pendingMediaKeys.delete(peerDeviceId);
+          this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), 'e2ee_mismatch');
+          this.emitError('Peer stripped identity signature against a pinned key! Media key withheld.');
+          break;
+        }
+
         const trust = await verifyPeerEphemeralKey({
           callId: targetCallId,
           ephPublicKeyB64: String(msg.publicKey),
@@ -812,30 +1309,52 @@ export class WebAudioSoftphone {
           identityPublicKey: msg.identityPublicKey,
           expectedIdentityPublicKey: msg.expectedIdentityPublicKey
         });
-        this.peerTrustByDevice.set(peerDeviceId, msg.legacyUnsigned ? (trust === 'mismatch' ? 'mismatch' : 'unverified') : trust);
+        const finalTrust = msg.legacyUnsigned ? (trust === 'mismatch' ? 'mismatch' : 'unverified') : trust;
+        this.peerTrustByDevice.set(peerDeviceId, finalTrust);
 
-        if (this.e2eeSession.isLeader()) {
-          try {
-            const wrapped = await this.e2eeSession.wrapMediaKeyForPeer(msg.publicKey);
+        // STRICT SECURITY FIX: Refuse to wrap/transmit media key when signature or expected identity fails!
+        if (finalTrust === 'mismatch') {
+          this.verifiedPeers.delete(peerDeviceId);
+          this.pendingMediaKeys.delete(peerDeviceId);
+          this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), 'e2ee_mismatch');
+          this.emitError('Peer identity key verification failed! Media key withheld.');
+          break;
+        }
+
+        // Enforce TOFU Identity Pinning for signed peers
+        if (msg.identityPublicKey && finalTrust === 'verified') {
+          const tofu = checkOrPinPeerIdentity(peerDeviceId, String(msg.identityPublicKey));
+          if (tofu.status === 'changed') {
+            this.peerTrustByDevice.set(peerDeviceId, 'tofu_pending');
+            this.verifiedPeers.delete(peerDeviceId);
+            const alert: TofuAlertInfo = {
+              callId: targetCallId,
+              peerDeviceId,
+              oldFingerprint: tofu.oldFingerprint,
+              newFingerprint: tofu.newFingerprint,
+              peerEphemeralPubKey: String(msg.publicKey),
+              peerIdentityPublicKey: String(msg.identityPublicKey),
+              peerUserId: msg.userId
+            };
+            this.emitTofuAlert(alert);
+            this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), 'e2ee_mismatch');
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
               this.ws.send(
                 JSON.stringify({
-                  type: 'e2ee_media_key',
+                  type: 'e2ee_tofu_alert',
                   callId: targetCallId,
-                  deviceId: this.deviceId,
-                  targetDeviceId: peerDeviceId,
-                  targetUserId: msg.userId,
-                  ...wrapped
+                  peerDeviceId,
+                  identityPublicKey: String(msg.identityPublicKey),
+                  oldFingerprintWords: tofu.oldFingerprint?.words.split(' ') || [],
+                  newFingerprintWords: tofu.newFingerprint?.words.split(' ') || []
                 })
               );
             }
-            this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), this.computeAggregateE2eeMode());
-          } catch (err: any) {
-            console.error('[WebSoftphone] E2EE key wrap failed:', err);
+            break;
           }
-        } else if (this.e2eeSession.isReady()) {
-          this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), this.computeAggregateE2eeMode());
         }
+
+        await this.finalizeTrustedPeer(peerDeviceId, targetCallId, String(msg.publicKey), msg.identityPublicKey || null, msg.userId);
         break;
       }
 
@@ -844,27 +1363,166 @@ export class WebAudioSoftphone {
           await this.e2eeInitPromise.catch(() => {});
         }
         if (!this.e2eeSession || !msg.wrappedKey || !msg.senderPublicKey) break;
+        if (msg.callId && String(msg.callId) !== this.currentCallId) break;
         if (msg.targetDeviceId && msg.targetDeviceId !== this.deviceId) break;
 
-        try {
-          const safetyCode = await this.e2eeSession.receiveWrappedMediaKey({
-            keyId: msg.keyId,
-            iv: msg.iv,
-            tag: msg.tag,
-            wrappedKey: msg.wrappedKey,
-            senderPublicKey: msg.senderPublicKey
-          });
-          this.emitE2eeEstablished(safetyCode, this.computeAggregateE2eeMode());
-        } catch (err: any) {
-          console.error('[WebSoftphone] E2EE media key unwrap failed:', err);
-          this.emitError('Failed to verify E2EE session key');
+        const senderDeviceId = String(msg.senderDeviceId || '');
+        if (!senderDeviceId || this.peerTrustByDevice.get(senderDeviceId) === 'mismatch') {
+          break;
+        }
+
+        const verifiedPeer = this.verifiedPeers.get(senderDeviceId);
+        if (!verifiedPeer) {
+          // Buffer until verified (or TOFU-confirmed) e2ee_peer_pub arrives
+          this.pendingMediaKeys.set(senderDeviceId, msg);
+          break;
+        }
+        if (verifiedPeer.ephPub !== String(msg.senderPublicKey)) {
+          this.emitError('Rejected E2EE media key with unverified ephemeral sender key');
+          break;
+        }
+
+        await this.applyWrappedMediaKey(msg);
+        break;
+      }
+
+      case 'e2ee_request_safety_words': {
+        if (this.e2eeSession?.isReady() && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          const wordIndices = this.e2eeSession.getSafetyWordIndices();
+          if (wordIndices) {
+            this.ws.send(
+              JSON.stringify({
+                type: 'e2ee_safety_words',
+                callId: String(msg.callId || this.currentCallId),
+                wordIndices
+              })
+            );
+          }
+        }
+        break;
+      }
+
+      case 'e2ee_tofu_alert': {
+        const senderDevId = String(msg.sourceDeviceId || msg.deviceId || '');
+        if (senderDevId && senderDevId === this.deviceId) break;
+        const alertCallId = String(msg.callId || this.currentCallId);
+        if (alertCallId && this.currentCallId && alertCallId !== this.currentCallId) break;
+
+        const oldWords = Array.isArray(msg.oldFingerprintWords)
+          ? msg.oldFingerprintWords.map(String).filter(Boolean)
+          : [];
+        const newWords = Array.isArray(msg.newFingerprintWords)
+          ? msg.newFingerprintWords.map(String).filter(Boolean)
+          : [];
+
+        const oldFingerprint: PublicKeyFingerprint | null =
+          oldWords.length > 0
+            ? { hex: 'Pinned Key', words: oldWords.join(' '), wordIndices: [0, 0] }
+            : null;
+        let newFingerprint: PublicKeyFingerprint | null = msg.identityPublicKey
+          ? computePublicKeyFingerprint(String(msg.identityPublicKey))
+          : null;
+        if (!newFingerprint && newWords.length > 0) {
+          newFingerprint = { hex: 'New Peer Key', words: newWords.join(' '), wordIndices: [0, 0] };
+        }
+
+        this.emitTofuAlert({
+          callId: alertCallId,
+          peerDeviceId: String(msg.peerDeviceId || senderDevId || 'peer'),
+          sourceDeviceId: senderDevId || undefined,
+          oldFingerprint,
+          newFingerprint,
+          peerEphemeralPubKey: '',
+          peerIdentityPublicKey: msg.identityPublicKey ? String(msg.identityPublicKey) : ''
+        });
+        break;
+      }
+
+      case 'e2ee_tofu_confirm_pin': {
+        if (msg.callId && this.currentCallId && String(msg.callId) !== this.currentCallId) break;
+        const alert = this.activeTofuAlert;
+        if (!alert) break;
+        if (!msg.peerDeviceId || String(msg.peerDeviceId) === alert.peerDeviceId) {
+          await this.acceptTofuKeyChange(alert.peerDeviceId, true);
+        }
+        break;
+      }
+
+      case 'participant_left': {
+        if (msg.callId && this.currentCallId && String(msg.callId) !== this.currentCallId) break;
+        if (msg.deviceId) {
+          const leftDevId = String(msg.deviceId);
+          this.peerTrustByDevice.delete(leftDevId);
+          this.verifiedPeers.delete(leftDevId);
+          this.pendingMediaKeys.delete(leftDevId);
+          if (this.activeTofuAlert?.peerDeviceId === leftDevId) {
+            this.emitTofuAlert(null);
+          }
+          if (this.e2eeSession?.isReady()) {
+            this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), this.computeAggregateE2eeMode());
+          }
+        }
+        if (typeof msg.senderSlot === 'number') {
+          const staleDec = this.opusDecodersBySlot.get(msg.senderSlot);
+          if (staleDec) {
+            try {
+              staleDec.close();
+            } catch {
+              // Ignore
+            }
+            this.opusDecodersBySlot.delete(msg.senderSlot);
+          }
+          this.rxOpusTimestamps.delete(msg.senderSlot);
+        }
+        break;
+      }
+
+      case 'call_codec_changed': {
+        if (msg.callId && this.currentCallId && String(msg.callId) !== this.currentCallId) break;
+        if (
+          msg.negotiatedCodec === 'ima_adpcm' ||
+          msg.negotiatedCodec === 'opus' ||
+          msg.negotiatedCodec === 'pcm16'
+        ) {
+          this.emitCodecChange(msg.negotiatedCodec);
+          if (msg.negotiatedCodec === 'opus') {
+            this.initOpusEncoder();
+          } else if (this.opusEncoder) {
+            try {
+              this.opusEncoder.close();
+            } catch {
+              // Ignore
+            }
+            this.opusEncoder = null;
+            this.txOpusTimestampUs = 0;
+          }
         }
         break;
       }
 
       case 'e2ee_leader_changed': {
         if (this.e2eeSession && (!msg.callId || msg.callId === this.currentCallId) && msg.isKeyLeader) {
-          this.e2eeSession.promoteToLeader();
+          try {
+            const safetyCode = await this.e2eeSession.promoteToLeader();
+            this.emitE2eeEstablished(safetyCode, this.computeAggregateE2eeMode());
+            for (const [peerDevId, peerInfo] of this.verifiedPeers.entries()) {
+              const wrapped = await this.e2eeSession.wrapMediaKeyForPeer(peerInfo.ephPub);
+              if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(
+                  JSON.stringify({
+                    type: 'e2ee_media_key',
+                    callId: this.currentCallId,
+                    deviceId: this.deviceId,
+                    targetDeviceId: peerDevId,
+                    targetUserId: peerInfo.userId,
+                    ...wrapped
+                  })
+                );
+              }
+            }
+          } catch (err) {
+            console.error('[WebSoftphone] Leader key rotation failed:', err);
+          }
         }
         break;
       }
@@ -882,21 +1540,52 @@ export class WebAudioSoftphone {
 
       case 'voicemail_stream_start': {
         const vmId = Number(msg.vmId);
-        this.vmStreamState = {
+        const chunkedV2 = Boolean(msg.chunkedV2) || msg.format === 'dtvm2';
+        this.vmStreamState?.decryptor?.destroy();
+        this.clearFallbackVoicemailPlayback();
+        this.nextPlayTime = 0;
+
+        const streamObj: VmStreamAssembly = {
           vmId,
           ephemeralPublicKey: String(msg.ephemeralPublicKey || ''),
           iv: String(msg.iv || ''),
           tag: String(msg.tag || ''),
           totalBytes: Number(msg.totalBytes) || 0,
+          chunkedV2,
+          headerStripped: false,
+          remainderByte: null,
           chunks: new Map(),
           maxSeq: -1
         };
+        this.vmStreamState = streamObj;
+
         const ctx = this.initAudioContext();
-        void this.ensurePlaybackWorklet(ctx);
+        if (chunkedV2) {
+          const decryptor = new VoicemailStreamDecryptor();
+          streamObj.decryptor = decryptor;
+          streamObj.queue = (async () => {
+            const workletReady = await this.ensurePlaybackWorklet(ctx);
+            streamObj.useWorklet = workletReady && Boolean(this.playbackWorkletNode);
+            if (streamObj.useWorklet && this.playbackWorkletNode) {
+              this.playbackWorkletNode.port.postMessage({ type: 'vm_clear' });
+            }
+            await decryptor.init(streamObj.ephemeralPublicKey, streamObj.iv);
+          })().catch((err: any) => {
+            decryptor.destroy();
+            if (this.vmStreamState === streamObj) {
+              this.vmStreamState = null;
+            }
+            this.emitError(err?.message || 'Unable to stream Zero-Access voicemail.');
+            this.sendVoicemailPlaybackDone(vmId);
+          });
+        } else {
+          void this.ensurePlaybackWorklet(ctx);
+        }
         break;
       }
 
       case 'voicemail_playback_abort': {
+        this.vmStreamState?.decryptor?.destroy();
         this.vmStreamState = null;
         this.clearFallbackVoicemailPlayback();
         this.playbackWorkletNode?.port.postMessage({ type: 'vm_clear' });
@@ -1233,14 +1922,52 @@ export class WebAudioSoftphone {
       frame.set(new Uint8Array(pcm16.buffer), 1);
       this.ws.send(frame.buffer);
     } else if (canSendE2ee && this.e2eeSession) {
-      void this.e2eeSession
-        .encryptPcmFrame(pcm16)
-        .then((encryptedFrame) => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
-            this.ws.send(encryptedFrame.buffer);
+      if (this.activeCodec === 'opus' && this.opusEncoder) {
+        let audioData: any = null;
+        try {
+          const g = globalThis as any;
+          audioData = new g.AudioData({
+            format: 's16',
+            sampleRate: 16000,
+            numberOfFrames: pcm16.length,
+            numberOfChannels: 1,
+            timestamp: this.txOpusTimestampUs,
+            data: pcm16
+          });
+          this.txOpusTimestampUs += 16000;
+          this.opusEncoder.encode(audioData);
+          return;
+        } catch {
+          // Fallback to IMA-ADPCM below
+        } finally {
+          try {
+            audioData?.close?.();
+          } catch {
+            // Ignore
           }
-        })
-        .catch(() => {});
+        }
+      }
+
+      if (this.activeCodec === 'ima_adpcm') {
+        const adpcm = encodeImaAdpcmBlock(pcm16, this.imaAdpcmState);
+        void this.e2eeSession
+          .encryptCodecFrame(adpcm, CALL_CODEC_IMA_ADPCM)
+          .then((encryptedFrame) => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
+              this.ws.send(encryptedFrame.buffer);
+            }
+          })
+          .catch(() => {});
+      } else {
+        void this.e2eeSession
+          .encryptPcmFrame(pcm16)
+          .then((encryptedFrame) => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
+              this.ws.send(encryptedFrame.buffer);
+            }
+          })
+          .catch(() => {});
+      }
     }
   }
 
@@ -1499,6 +2226,7 @@ export class WebAudioSoftphone {
     this.clearCallTimers();
     this.stopTone();
     this.clearFallbackVoicemailPlayback();
+    this.vmStreamState?.decryptor?.destroy();
     this.vmStreamState = null;
     this.nextPlayTime = 0;
 
@@ -1522,9 +2250,16 @@ export class WebAudioSoftphone {
     }
 
     this.cleanupMicrophoneNodes();
+    this.cleanupOpusCodecs();
+    this.e2eeSession?.destroy();
     this.e2eeSession = null;
     this.e2eeInitPromise = null;
+    this.currentCallId = '';
     this.peerTrustByDevice.clear();
+    this.verifiedPeers.clear();
+    this.pendingMediaKeys.clear();
+    this.emitTofuAlert(null);
+    this.emitCodecChange('pcm16');
     this.isSystemLine = false;
     this.isVoicemail = false;
     this.isLoopback = false;
@@ -1545,9 +2280,124 @@ export class WebAudioSoftphone {
     }
   }
 
+  private async applyWrappedMediaKey(msg: any) {
+    if (!this.e2eeSession) return;
+    try {
+      const safetyCode = await this.e2eeSession.receiveWrappedMediaKey({
+        keyId: msg.keyId,
+        iv: msg.iv,
+        tag: msg.tag,
+        wrappedKey: msg.wrappedKey,
+        senderPublicKey: msg.senderPublicKey
+      });
+      this.emitE2eeEstablished(safetyCode, this.computeAggregateE2eeMode());
+    } catch (err: any) {
+      console.error('[WebSoftphone] E2EE media key unwrap failed:', err);
+      this.emitError('Failed to verify E2EE session key');
+    }
+  }
+
+  private async finalizeTrustedPeer(
+    peerDeviceId: string,
+    targetCallId: string,
+    ephPubKey: string,
+    identityPublicKey: string | null,
+    userId?: number
+  ) {
+    if (!this.e2eeSession) return;
+    this.verifiedPeers.set(peerDeviceId, { ephPub: ephPubKey, identityPublicKey, userId });
+
+    if (this.e2eeSession.isLeader()) {
+      try {
+        const wrapped = await this.e2eeSession.wrapMediaKeyForPeer(ephPubKey);
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(
+            JSON.stringify({
+              type: 'e2ee_media_key',
+              callId: targetCallId,
+              deviceId: this.deviceId,
+              targetDeviceId: peerDeviceId,
+              targetUserId: userId,
+              ...wrapped
+            })
+          );
+        }
+        this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), this.computeAggregateE2eeMode());
+      } catch (err: any) {
+        console.error('[WebSoftphone] E2EE key wrap failed:', err);
+      }
+    } else {
+      const buffered = this.pendingMediaKeys.get(peerDeviceId);
+      if (buffered && String(buffered.senderPublicKey) === ephPubKey) {
+        this.pendingMediaKeys.delete(peerDeviceId);
+        await this.applyWrappedMediaKey(buffered);
+      } else if (this.e2eeSession.isReady()) {
+        this.emitE2eeEstablished(this.e2eeSession.getSafetyCode(), this.computeAggregateE2eeMode());
+      }
+    }
+  }
+
+  public async acceptTofuKeyChange(peerDeviceId?: string, fromRemote = false) {
+    const alert = this.activeTofuAlert;
+    if (!alert) return;
+    if (peerDeviceId && alert.peerDeviceId !== peerDeviceId) return;
+
+    if (alert.peerIdentityPublicKey) {
+      forceRepinPeerIdentity(alert.peerDeviceId, alert.peerIdentityPublicKey);
+    }
+    this.peerTrustByDevice.set(alert.peerDeviceId, 'verified');
+    this.emitTofuAlert(null);
+
+    if (!fromRemote && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'e2ee_tofu_confirm_pin',
+          callId: alert.callId,
+          peerDeviceId: alert.peerDeviceId,
+          ...(alert.sourceDeviceId ? { targetDeviceId: alert.sourceDeviceId } : {}),
+          identityPublicKey: alert.peerIdentityPublicKey
+        })
+      );
+    }
+
+    if (alert.peerEphemeralPubKey && this.e2eeSession) {
+      await this.finalizeTrustedPeer(
+        alert.peerDeviceId,
+        alert.callId,
+        alert.peerEphemeralPubKey,
+        alert.peerIdentityPublicKey || null,
+        alert.peerUserId
+      );
+    }
+  }
+
+  public requestSpokenSafetyWords() {
+    if (!this.e2eeSession?.isReady() || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const wordIndices = this.e2eeSession.getSafetyWordIndices();
+    if (!wordIndices) return;
+    this.ws.send(
+      JSON.stringify({
+        type: 'e2ee_safety_words',
+        callId: this.currentCallId,
+        wordIndices
+      })
+    );
+  }
+
   public destroy() {
     this.endCall('destroy', true);
     this.clearHeartbeat();
+    this.clearCallTimers();
+    this.cleanupOpusCodecs();
+    this.vmStreamState?.decryptor?.destroy();
+    this.vmStreamState = null;
+    this.e2eeSession?.destroy();
+    this.e2eeSession = null;
+    this.deviceId = '';
+    this.connectedUserId = null;
+    this.currentCallId = '';
+    this.callState = 'idle';
+    this.emitStateChange('idle');
     if (this.playbackWorkletNode) {
       try {
         this.playbackWorkletNode.port.onmessage = null;

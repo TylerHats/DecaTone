@@ -33,6 +33,7 @@ class DecaTonePlaybackProcessor extends AudioWorkletProcessor {
     this.vmCurr = 0.0;
     this.vmNext = 0.0;
     this.vmPrimed = false;
+    this.vmTailSamplePending = false;
     this.vmActiveId = null;
     this.vmAllChunksReceived = false;
 
@@ -60,9 +61,12 @@ class DecaTonePlaybackProcessor extends AudioWorkletProcessor {
         }
       } else if (msg.type === 'vm_end') {
         if (this.vmActiveId === null || msg.vmId === this.vmActiveId) {
+          if (this.vmActiveId === null && msg.vmId !== undefined && msg.vmId !== null) {
+            this.vmActiveId = msg.vmId;
+          }
           this.vmAllChunksReceived = true;
-          if (this.vmChunks.length === 0) {
-            const doneId = this.vmActiveId;
+          if (!this.vmPrimed && this.vmChunks.length === 0) {
+            const doneId = this.vmActiveId ?? msg.vmId ?? null;
             this.resetVoicemail();
             this.port.postMessage({ type: 'voicemail_drain_complete', vmId: doneId });
           }
@@ -94,6 +98,7 @@ class DecaTonePlaybackProcessor extends AudioWorkletProcessor {
     this.vmCurr = 0.0;
     this.vmNext = 0.0;
     this.vmPrimed = false;
+    this.vmTailSamplePending = false;
     this.vmActiveId = null;
     this.vmAllChunksReceived = false;
   }
@@ -168,6 +173,7 @@ class DecaTonePlaybackProcessor extends AudioWorkletProcessor {
       const second = this.popVmSample();
       this.vmCurr = first;
       this.vmNext = second !== null ? second : first;
+      this.vmTailSamplePending = second === null;
       this.vmPhase = 0.0;
       this.vmPrimed = true;
     }
@@ -175,13 +181,20 @@ class DecaTonePlaybackProcessor extends AudioWorkletProcessor {
     this.vmPhase += this.ratio;
     while (this.vmPhase >= 1.0) {
       this.vmPhase -= 1.0;
-      this.vmCurr = this.vmNext;
       const nxt = this.popVmSample();
       if (nxt === null) {
-        this.vmNext = 0.0;
-        this.vmPrimed = false;
+        if (this.vmTailSamplePending) {
+          this.vmTailSamplePending = false;
+          this.vmNext = 0.0;
+          this.vmPrimed = false;
+          break;
+        }
+        this.vmTailSamplePending = true;
+        this.vmCurr = this.vmNext;
         break;
       }
+      this.vmTailSamplePending = false;
+      this.vmCurr = this.vmNext;
       this.vmNext = nxt;
     }
     return out;

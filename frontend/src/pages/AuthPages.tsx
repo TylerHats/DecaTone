@@ -234,6 +234,7 @@ export const RegisterPage: React.FC = () => {
       });
       setRecoveryKeyShown(recoveryKey);
     } catch (err: any) {
+      clearUnlockedKey();
       setError(err?.message || 'Registration failed');
     } finally {
       setSubmitting(false);

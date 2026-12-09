@@ -462,8 +462,14 @@ export const InteractiveRotaryDial: React.FC<InteractiveRotaryDialProps> = ({
                 type="button"
                 key={`hole-${conf.digit}`}
                 disabled={disabled}
-                onPointerDown={(e) => handlePointerDown(conf, e)}
-                onPointerUp={handlePointerUp}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  handlePointerDown(conf, e);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  handlePointerUp(e);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();

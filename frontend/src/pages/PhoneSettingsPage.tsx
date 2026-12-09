@@ -33,6 +33,7 @@ import {
 import { usePhone } from '../context/PhoneContext';
 import { useAuth } from '../context/AuthContext';
 import {
+  clearUnlockedKey,
   generateRecoveryKey,
   getUnlockedKeyBundle,
   hasRawKeyInMemory,
@@ -96,7 +97,9 @@ export const PhoneSettingsPage: React.FC = () => {
     selectedPhoneId,
     calibrationProgress,
     phonesNeedingPasswordSync,
+    phonesNeedingVmKeySync,
     syncDeviceVmKeys,
+    authorizeDeviceVmKey,
     setWebPhoneModalOpen,
     selectPhone,
     updatePhoneSettings,
@@ -106,7 +109,7 @@ export const PhoneSettingsPage: React.FC = () => {
     unclaimDevice,
     fetchPhones
   } = usePhone();
-  const { user, login, unlockE2ee, refreshUser, logout } = useAuth();
+  const { user, isVaultUnlocked, login, unlockE2ee, refreshUser, logout } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'standard' | 'resonance' | 'diagnostics' | 'services' | 'account'>('standard');
   const [showPairingModal, setShowPairingModal] = useState(false);
@@ -130,6 +133,7 @@ export const PhoneSettingsPage: React.FC = () => {
   const [otaAutoUpdateEnabled, setOtaAutoUpdateEnabled] = useState(true);
   const [otaUpdateTime, setOtaUpdateTime] = useState('03:00');
   const [otaUpdateChannel, setOtaUpdateChannel] = useState('stable');
+  const [callCodec, setCallCodec] = useState('auto');
 
   // Pairing State
   const [pairingCodeInput, setPairingCodeInput] = useState('');
@@ -235,6 +239,7 @@ export const PhoneSettingsPage: React.FC = () => {
       recAudioCtxRef.current.close().catch(() => {});
       recAudioCtxRef.current = null;
     }
+    recChunksRef.current = [];
   }, []);
 
   useEffect(() => {
@@ -301,6 +306,7 @@ export const PhoneSettingsPage: React.FC = () => {
       setOtaAutoUpdateEnabled(phone.otaAutoUpdateEnabled !== false);
       setOtaUpdateTime(phone.otaUpdateTime || '03:00');
       setOtaUpdateChannel(phone.otaUpdateChannel || 'stable');
+      setCallCodec(phone.callCodec || 'auto');
     }
   }, [phone]);
 
@@ -378,7 +384,8 @@ export const PhoneSettingsPage: React.FC = () => {
         callForwardNumber: forwardToNumber.trim(),
         otaAutoUpdateEnabled,
         otaUpdateTime,
-        otaUpdateChannel
+        otaUpdateChannel,
+        callCodec
       });
       if (!ok) {
         throw new Error('Failed to save telephone settings. Please verify your connection and try again.');
@@ -623,6 +630,7 @@ export const PhoneSettingsPage: React.FC = () => {
 
     setChangingPassword(true);
     setToast(null);
+    const hadExistingKeyPair = Boolean(user?.encryptedPrivateKey);
     try {
       const rewrapped = await rewrapUserKeyBundleForPasswordChange(
         currentPassword,
@@ -667,6 +675,9 @@ export const PhoneSettingsPage: React.FC = () => {
         text: 'Password updated and your Zero-Access E2EE key bundle was safely re-wrapped!'
       });
     } catch (err: any) {
+      if (!hadExistingKeyPair) {
+        clearUnlockedKey();
+      }
       setToast({ type: 'error', text: err.message || 'Failed to change password' });
     } finally {
       setChangingPassword(false);
@@ -723,9 +734,12 @@ export const PhoneSettingsPage: React.FC = () => {
     setToast(null);
     try {
       await unlockE2ee(syncPasswordInput);
-      await syncDeviceVmKeys();
+      await fetchPhones();
       setSyncPasswordInput('');
-      setToast({ type: 'success', text: 'Wrapped Zero-Access voicemail key synced to your hardware telephone!' });
+      setToast({
+        type: 'success',
+        text: 'Vault unlocked! Verify your hardware fingerprint words below and authorize voicemail access.'
+      });
     } catch (err: any) {
       setToast({ type: 'error', text: err?.message || 'Failed to unwrap vault key' });
     } finally {
@@ -895,7 +909,10 @@ export const PhoneSettingsPage: React.FC = () => {
     try {
       const success = await claimPhoneByCode(pairingCodeInput.trim(), newPhoneLabel.trim() || 'Main Phone');
       if (success) {
-        setToast({ type: 'success', text: 'Telephone successfully paired and synced with your E2EE voicemail key!' });
+        setToast({
+          type: 'success',
+          text: 'Telephone paired! Unlock your vault (if locked) and verify the device fingerprint below to authorize voicemail access.'
+        });
         setShowPairingModal(false);
         setPairingCodeInput('');
         setNewPhoneLabel('Main Phone');
@@ -1002,7 +1019,7 @@ export const PhoneSettingsPage: React.FC = () => {
           style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', padding: '1rem 1.25rem' }}
         >
           <div style={{ fontSize: '0.86rem', color: '#fde68a', maxWidth: '520px' }}>
-            <strong style={{ color: '#fff' }}>Sync Voicemail Key to Hardware Phone:</strong> Enter your password once to wrap and authorize your paired ESP32-S3 phone for Dial-0 encrypted voicemail playback.
+            <strong style={{ color: '#fff' }}>Sync Voicemail Key to Hardware Phone:</strong> Enter your password once to unlock your Zero-Access Vault and verify device fingerprints before syncing.
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
             <input
@@ -1015,10 +1032,60 @@ export const PhoneSettingsPage: React.FC = () => {
               required
             />
             <button type="submit" disabled={syncingDeviceKey} className="btn btn-amber btn-sm">
-              {syncingDeviceKey ? 'Syncing...' : 'Authorize Hardware Phone'}
+              {syncingDeviceKey ? 'Syncing...' : 'Unlock & Authorize'}
             </button>
           </div>
         </form>
+      )}
+
+      {isVaultUnlocked && !phonesNeedingPasswordSync && phonesNeedingVmKeySync.length > 0 && (
+        <div
+          className="glass-card highlight-amber"
+          style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', padding: '1rem 1.25rem' }}
+        >
+          <div style={{ fontSize: '0.86rem', color: '#fde68a' }}>
+            <strong style={{ color: '#fff' }}>Verify Hardware Identity & Authorize Voicemail Key:</strong> Confirm the verification words match what your rotary handset speaks when lifted, then authorize Dial-0 voicemail decryption.
+          </div>
+          {phonesNeedingVmKeySync.map((p) => (
+            <div
+              key={p.deviceId}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '0.75rem',
+                background: 'rgba(0,0,0,0.25)',
+                padding: '0.65rem 0.9rem',
+                borderRadius: 'var(--radius-sm)'
+              }}
+            >
+              <div style={{ fontSize: '0.82rem' }}>
+                <strong style={{ color: '#fff' }}>{p.phoneLabel}</strong> ({p.deviceId})
+                {p.deviceKeyFingerprint && (
+                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem', color: 'var(--accent-cyan)', marginTop: '0.15rem' }}>
+                    Fingerprint Words: <strong>{p.deviceKeyFingerprint.words}</strong> ({p.deviceKeyFingerprint.hex})
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-amber btn-sm"
+                onClick={async () => {
+                  const ok = await authorizeDeviceVmKey(p.deviceId);
+                  setToast({
+                    type: ok ? 'success' : 'error',
+                    text: ok
+                      ? `Authorized Zero-Access voicemail key for ${p.phoneLabel}`
+                      : `Unlock vault first or retry authorizing ${p.phoneLabel}`
+                  });
+                }}
+              >
+                Trust Fingerprint & Sync Key
+              </button>
+            </div>
+          ))}
+        </div>
       )}
 
       {toast && (
@@ -1238,6 +1305,20 @@ export const PhoneSettingsPage: React.FC = () => {
               </div>
             </div>
 
+            <div className="form-group" style={{ marginBottom: '1.5rem' }}>
+              <label className="form-label">Call Audio Codec (Bandwidth vs Raw PCM)</label>
+              <select
+                className="form-select"
+                value={callCodec}
+                onChange={(e) => setCallCodec(e.target.value)}
+              >
+                <option value="auto">Auto Negotiate (Recommended — Opus / IMA-ADPCM / PCM16)</option>
+                <option value="ima_adpcm">IMA-ADPCM 4:1 Compressed (~66 kbps encrypted)</option>
+                <option value="opus">Opus WebCodecs (Web/Compatible clients)</option>
+                <option value="pcm16">Uncompressed PCM16 (256 kbps raw audio)</option>
+              </select>
+            </div>
+
             {/* Volume, Mic & Sidetone Sliders */}
             <div className="grid-3" style={{ marginBottom: '1.5rem' }}>
               <div className="form-group">
@@ -1431,7 +1512,7 @@ export const PhoneSettingsPage: React.FC = () => {
                   Installed: <strong style={{ color: '#fff', fontFamily: 'var(--font-mono)' }}>v{phone.firmwareVersion || '1.0.0'}</strong>
                   {' '}&bull; Server Latest:{' '}
                   <strong style={{ color: 'var(--accent-amber)', fontFamily: 'var(--font-mono)' }}>
-                    v{firmwareInfo?.version || '1.2.2'}
+                    v{firmwareInfo?.version || '1.4.0'}
                   </strong>
                 </p>
               </div>

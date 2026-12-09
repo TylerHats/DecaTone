@@ -16,8 +16,15 @@ import { usePhone } from '../context/PhoneContext';
 import { copyToClipboard } from '../utils/clipboard';
 
 export const OnboardingPage: React.FC = () => {
-  const { user } = useAuth();
-  const { claimPhoneByCode, testRing } = usePhone();
+  const { user, isVaultUnlocked, unlockE2ee } = useAuth();
+  const {
+    claimPhoneByCode,
+    testRing,
+    phonesNeedingPasswordSync,
+    phonesNeedingVmKeySync,
+    authorizeDeviceVmKey,
+    fetchPhones
+  } = usePhone();
   const navigate = useNavigate();
 
   const [step, setStep] = useState(1);
@@ -28,6 +35,9 @@ export const OnboardingPage: React.FC = () => {
   const [pairError, setPairError] = useState('');
   const [testingRing, setTestingRing] = useState(false);
   const [ringSuccess, setRingSuccess] = useState(false);
+  const [unlockPw, setUnlockPw] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+  const [unlockErr, setUnlockErr] = useState('');
 
   const serverUrl = window.location.origin;
 
@@ -479,6 +489,82 @@ export const OnboardingPage: React.FC = () => {
                 }}
               >
                 <CheckCircle2 size={16} /> Signal sent! Your telephone should be ringing.
+              </div>
+            )}
+
+            {phonesNeedingPasswordSync && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!unlockPw) return;
+                  setUnlocking(true);
+                  setUnlockErr('');
+                  try {
+                    await unlockE2ee(unlockPw);
+                    await fetchPhones();
+                    setUnlockPw('');
+                  } catch (err: any) {
+                    setUnlockErr(err?.message || 'Failed to unlock Zero-Access vault');
+                  } finally {
+                    setUnlocking(false);
+                  }
+                }}
+                style={{
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                  borderRadius: 'var(--radius-sm)',
+                  padding: '0.85rem',
+                  textAlign: 'left',
+                  fontSize: '0.8rem'
+                }}
+              >
+                <strong style={{ color: '#fde68a' }}>Unlock Zero-Access Vault to Authorize Voicemail Key:</strong>
+                <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
+                  <input
+                    type="password"
+                    className="form-input"
+                    placeholder="Account password"
+                    value={unlockPw}
+                    onChange={(e) => setUnlockPw(e.target.value)}
+                    style={{ flex: '1 1 180px' }}
+                    required
+                  />
+                  <button type="submit" disabled={unlocking} className="btn btn-amber btn-sm">
+                    {unlocking ? 'Unlocking...' : 'Unlock Vault'}
+                  </button>
+                </div>
+                {unlockErr && <div style={{ color: '#fda4af', marginTop: '0.35rem' }}>{unlockErr}</div>}
+              </form>
+            )}
+
+            {isVaultUnlocked && !phonesNeedingPasswordSync && phonesNeedingVmKeySync.length > 0 && (
+              <div
+                style={{
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                  borderRadius: 'var(--radius-sm)',
+                  padding: '0.85rem',
+                  textAlign: 'left',
+                  fontSize: '0.8rem'
+                }}
+              >
+                <strong style={{ color: '#fde68a' }}>Verify Hardware Fingerprint & Authorize Voicemail Key:</strong>
+                {phonesNeedingVmKeySync.map((p) => (
+                  <div key={p.deviceId} style={{ marginTop: '0.45rem' }}>
+                    {p.deviceKeyFingerprint && (
+                      <div style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)', marginBottom: '0.4rem' }}>
+                        {p.deviceKeyFingerprint.words} ({p.deviceKeyFingerprint.hex})
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void authorizeDeviceVmKey(p.deviceId)}
+                      className="btn btn-amber btn-sm"
+                    >
+                      Trust Fingerprint & Authorize Dial-0 Voicemail
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>

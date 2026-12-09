@@ -1,11 +1,37 @@
 #include "provisioning.h"
 #include "e2ee_crypto.h"
 #include "tls_ca_bundle.h"
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-#include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
+#include <mbedtls/x509_crt.h>
+#include <math.h>
+#include <stdlib.h>
 
 ProvisioningManager Provisioning;
+
+namespace {
+struct RecursiveConfigLock {
+  SemaphoreHandle_t mtx;
+  bool locked = false;
+  explicit RecursiveConfigLock(SemaphoreHandle_t m) : mtx(m) {
+    if (mtx) {
+      locked = (xSemaphoreTakeRecursive(mtx, portMAX_DELAY) == pdTRUE);
+    }
+  }
+  ~RecursiveConfigLock() {
+    if (mtx && locked) {
+      xSemaphoreGiveRecursive(mtx);
+    }
+  }
+};
+
+bool isValidOtaPubKeyB64(const String& pubKeyB64) {
+  if (pubKeyB64.length() == 0) return false;
+  uint8_t buf[80];
+  size_t outLen = 0;
+  return E2eeCryptoManager::base64Decode(pubKeyB64.c_str(), pubKeyB64.length(), buf, sizeof(buf), outLen) &&
+         outLen == 65 && buf[0] == 0x04;
+}
+} // namespace
 
 String ProvisioningManager::generateUniqueDeviceId() {
   uint64_t chipid = ESP.getEfuseMac();
@@ -39,14 +65,16 @@ String ProvisioningManager::normalizeServerUrl(String rawUrl, String& outError) 
     rawUrl = rawUrl.substring(0, rawUrl.length() - 1);
   }
 
+  String lower = rawUrl;
+  lower.toLowerCase();
   String withoutProto = rawUrl;
-  bool isHttps = false;
+  bool isHttps = true; // Default bare hostnames to TLS
 
-  if (withoutProto.startsWith("https://")) {
-    withoutProto = withoutProto.substring(8);
+  if (lower.startsWith("https://")) {
+    withoutProto = rawUrl.substring(8);
     isHttps = true;
-  } else if (withoutProto.startsWith("http://")) {
-    withoutProto = withoutProto.substring(7);
+  } else if (lower.startsWith("http://")) {
+    withoutProto = rawUrl.substring(7);
     isHttps = false;
   }
 
@@ -152,6 +180,9 @@ bool ProvisioningManager::checkRuntimeFactoryResetHold() {
 }
 
 void ProvisioningManager::begin() {
+  if (!m_mutex) {
+    m_mutex = xSemaphoreCreateRecursiveMutex();
+  }
   m_prefs.begin(NVS_NAMESPACE, false);
 
   m_config.deviceId = m_prefs.getString("dev_id", "");
@@ -170,7 +201,26 @@ void ProvisioningManager::begin() {
   m_config.wifiSsid = m_prefs.getString("wifi_ssid", "");
   m_config.wifiPassword = m_prefs.getString("wifi_pass", "");
   m_config.serverBaseUrl = m_prefs.getString("server_url", "");
-  m_config.localCaPem = m_prefs.getString("local_ca_pem", "");
+
+  m_config.localCaPem = "";
+  size_t caBlobLen = m_prefs.getBytesLength("local_ca_pem");
+  if (caBlobLen > 0 && caBlobLen <= 8192) {
+    char* caBuf = static_cast<char*>(malloc(caBlobLen + 1));
+    if (caBuf) {
+      size_t readLen = m_prefs.getBytes("local_ca_pem", caBuf, caBlobLen);
+      caBuf[readLen] = '\0';
+      m_config.localCaPem = String(caBuf);
+      m_config.localCaPem.trim();
+      free(caBuf);
+    }
+  } else {
+    m_config.localCaPem = m_prefs.getString("local_ca_pem", "");
+    m_config.localCaPem.trim();
+  }
+
+  m_config.otaSigningPubKeyB64 = m_prefs.getString("ota_pub_b64", "");
+  m_config.callCodec = m_prefs.getString("call_codec", "auto");
+  if (m_config.callCodec.length() == 0) m_config.callCodec = "auto";
   m_config.deviceToken = m_prefs.getString("dev_token", "");
   m_config.wrappedVmKey = m_prefs.getString("vm_wrap", "");
   m_config.hardwareProfile = m_prefs.getString("hw_profile", "western_electric_500");
@@ -192,15 +242,37 @@ void ProvisioningManager::begin() {
   }
 }
 
+String ProvisioningManager::getPortalApPassword() const {
+  RecursiveConfigLock lock(m_mutex);
+  const mbedtls_md_info_t* mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!mdInfo) return String(AP_SETUP_PASSWORD);
+
+  String seed = m_config.deviceId + ":" + E2eeCryptoManager::base64Encode(m_devPubKey, sizeof(m_devPubKey));
+  uint8_t digest[32];
+  if (mbedtls_md(mdInfo, reinterpret_cast<const unsigned char*>(seed.c_str()), seed.length(), digest) != 0) {
+    return String(AP_SETUP_PASSWORD);
+  }
+
+  static constexpr char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  String pass;
+  pass.reserve(10);
+  for (int i = 0; i < 10; i++) {
+    pass += kAlphabet[digest[i] & 0x1FU];
+  }
+  return pass;
+}
+
 void ProvisioningManager::startCaptivePortal() {
-  m_isApMode = true;
+  m_isApMode.store(true, std::memory_order_release);
   WiFi.mode(WIFI_AP_STA);
 
-  String suffix = m_config.deviceId.length() >= 4
-    ? m_config.deviceId.substring(m_config.deviceId.length() - 4)
-    : m_config.deviceId;
+  DeviceConfig snapshot = getConfigCopy();
+  String suffix = snapshot.deviceId.length() >= 4
+    ? snapshot.deviceId.substring(snapshot.deviceId.length() - 4)
+    : snapshot.deviceId;
   String apName = "DecaTone-Setup-" + suffix;
-  WiFi.softAP(apName.c_str(), AP_SETUP_PASSWORD);
+  String apPass = getPortalApPassword();
+  WiFi.softAP(apName.c_str(), apPass.c_str());
 
   IPAddress apIP(192, 168, 4, 1);
   WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
@@ -212,14 +284,41 @@ void ProvisioningManager::startCaptivePortal() {
 
   // Captive Portal HTML Setup UI (Hardware Builder & WiFi Configuration)
   m_server->on("/", HTTP_GET, [this](AsyncWebServerRequest *request) {
-    String safeDevId = htmlEscape(m_config.deviceId);
-    String safeSsid = htmlEscape(m_config.wifiSsid);
-    String safeServer = htmlEscape(m_config.serverBaseUrl);
-    String safeLocalCa = htmlEscape(m_config.localCaPem);
-    String passPlaceholder = m_config.wifiPassword.length() > 0
+    DeviceConfig cfg = getConfigCopy();
+    String safeDevId = htmlEscape(cfg.deviceId);
+    String safeSsid = htmlEscape(cfg.wifiSsid);
+    String safeServer = htmlEscape(cfg.serverBaseUrl);
+    String safeLocalCa = htmlEscape(cfg.localCaPem);
+    String safeOtaPub = htmlEscape(cfg.otaSigningPubKeyB64);
+    String safeFpWords = htmlEscape(E2eeCryptoManager::computePublicKeyFingerprintWords(m_devPubKey));
+    String safeFpHex = htmlEscape(E2eeCryptoManager::computePublicKeyFingerprintHex(m_devPubKey));
+    String passPlaceholder = cfg.wifiPassword.length() > 0
       ? "Leave blank to keep saved password"
       : "WiFi Password";
-    String hfChecked = m_config.hookFlashEnabled ? "checked" : "";
+    String hfChecked = cfg.hookFlashEnabled ? "checked" : "";
+
+    auto profOpt = [&](const char* val, const char* label) -> String {
+      return String("<option value=\"") + val + "\"" + (cfg.hardwareProfile == val ? " selected" : "") + ">" + label + "</option>";
+    };
+    auto bellOpt = [&](float hz, const char* valStr, const char* label) -> String {
+      return String("<option value=\"") + valStr + "\"" + (fabsf(cfg.bellFrequencyHz - hz) < 0.25f ? " selected" : "") + ">" + label + "</option>";
+    };
+
+    String profileOptions =
+      profOpt("western_electric_500", "Western Electric 500 / 2500 (US Standard)") +
+      profOpt("western_electric_302", "Western Electric 302 / Metal Case (Antique US)") +
+      profOpt("gpo_746", "British GPO 706 / 746 (UK European)") +
+      profOpt("kellogg_harmonic", "Kellogg / Stromberg-Carlson (Harmonic Bells)") +
+      profOpt("ericofon", "Ericofon 'Cobra' (Buzzer/Electronic Ring)") +
+      profOpt("custom", "Custom / Other Retro Phone");
+
+    String bellOptions =
+      bellOpt(20.0f, "20.0", "20.0 Hz (North American Standard - WE C4A)") +
+      bellOpt(16.6f, "16.6", "16.6 Hz (North American Rural / Party Line)") +
+      bellOpt(25.0f, "25.0", "25.0 Hz (European / British GPO Standard)") +
+      bellOpt(30.0f, "30.0", "30.0 Hz (Kellogg Harmonic High-Pitch)") +
+      bellOpt(33.3f, "33.3", "33.3 Hz (Kellogg Harmonic Mid-Pitch)") +
+      bellOpt(50.0f, "50.0", "50.0 Hz (European Buzzer / Direct AC)");
 
     String html = R"rawliteral(<!DOCTYPE html>
 <html>
@@ -269,6 +368,7 @@ void ProvisioningManager::startCaptivePortal() {
     <div class="dev-box">
       <div style="font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.25rem;">YOUR UNIQUE DEVICE ID:</div>
       <div class="dev-id" id="devIdText">)rawliteral" + safeDevId + R"rawliteral(</div>
+      <div style="font-size: 0.78rem; color: #38bdf8; margin-top: 0.45rem;">Key Words: <strong>)rawliteral" + safeFpWords + R"rawliteral(</strong><br><span style="font-family: monospace; color: #94a3b8;">)rawliteral" + safeFpHex + R"rawliteral(</span></div>
       <button type="button" class="btn-copy" onclick="copyDevId(this)">Copy Device ID</button>
     </div>
 
@@ -284,29 +384,23 @@ void ProvisioningManager::startCaptivePortal() {
       <input type="text" name="server" required placeholder="https://decatone.example.com" value=")rawliteral" + safeServer + R"rawliteral(">
       <div class="hint">Domain or IP without subpaths (e.g. https://phone.example.com or http://192.168.1.50:4000)</div>
 
-      <label>Local Root CA Certificate PEM (Optional — for private LAN HTTPS)</label>
+      <label>Local Root CA Certificate PEM (Required for Private LAN HTTPS)</label>
       <textarea name="local_ca_pem" rows="4" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----">)rawliteral" + safeLocalCa + R"rawliteral(</textarea>
-      <div class="hint">Leave blank for Let's Encrypt/public HTTPS or automatic Local CA fetch during provisioning.</div>
+      <div class="hint">Download ca.crt from your DecaTone server and paste it here for self-signed HTTPS.</div>
+
+      <label>OTA Signing Public Key (Base64 P-256 — Recommended)</label>
+      <input type="text" name="ota_pub_b64" placeholder="BA..." value=")rawliteral" + safeOtaPub + R"rawliteral(">
+      <div class="hint">Found in Admin &rarr; Firmware OTA Manager. Enforces signed firmware verification.</div>
 
       <div class="section-title">Hardware Builder Specification</div>
       <label>Telephone Model &amp; Chassis Profile</label>
       <select name="profile">
-        <option value="western_electric_500">Western Electric 500 / 2500 (US Standard)</option>
-        <option value="western_electric_302">Western Electric 302 / Metal Case (Antique US)</option>
-        <option value="gpo_746">British GPO 706 / 746 (UK European)</option>
-        <option value="kellogg_harmonic">Kellogg / Stromberg-Carlson (Harmonic Bells)</option>
-        <option value="ericofon">Ericofon 'Cobra' (Buzzer/Electronic Ring)</option>
-        <option value="custom">Custom / Other Retro Phone</option>
+        )rawliteral" + profileOptions + R"rawliteral(
       </select>
 
       <label>Physical Bell AC Resonance Frequency</label>
       <select name="bellFreq">
-        <option value="20.0">20.0 Hz (North American Standard - WE C4A)</option>
-        <option value="16.6">16.6 Hz (North American Rural / Party Line)</option>
-        <option value="25.0">25.0 Hz (European / British GPO Standard)</option>
-        <option value="30.0">30.0 Hz (Kellogg Harmonic High-Pitch)</option>
-        <option value="33.3">33.3 Hz (Kellogg Harmonic Mid-Pitch)</option>
-        <option value="50.0">50.0 Hz (European Buzzer / Direct AC)</option>
+        )rawliteral" + bellOptions + R"rawliteral(
       </select>
 
       <div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem;">
@@ -331,6 +425,8 @@ void ProvisioningManager::startCaptivePortal() {
     String serverRaw = request->arg("server");
     String localCa = request->arg("local_ca_pem");
     localCa.trim();
+    String otaPub = request->arg("ota_pub_b64");
+    otaPub.trim();
     String profile = request->arg("profile");
     String bellFreqStr = request->arg("bellFreq");
     bool hookFlash = request->hasArg("hookFlash");
@@ -347,16 +443,33 @@ void ProvisioningManager::startCaptivePortal() {
       return;
     }
 
+    if (localCa.length() > 0 && !isValidX509Pem(localCa)) {
+      request->send(400, "text/html", "<h3>Configuration Error</h3><p>Invalid X.509 Local CA PEM certificate.</p><a href='/'>Go Back</a>");
+      return;
+    }
+
+    if (otaPub.length() > 0 && !isValidOtaPubKeyB64(otaPub)) {
+      request->send(400, "text/html", "<h3>Configuration Error</h3><p>Invalid OTA P-256 public key (expected Base64 65-byte uncompressed key).</p><a href='/'>Go Back</a>");
+      return;
+    }
+
     // Preserve saved WiFi password if field left blank
-    String effectivePass = (pass.length() == 0 && m_config.wifiPassword.length() > 0) ? m_config.wifiPassword : pass;
+    DeviceConfig cur = getConfigCopy();
+    String effectivePass = (pass.length() == 0 && cur.wifiPassword.length() > 0) ? cur.wifiPassword : pass;
     float bellFreq = bellFreqStr.length() > 0 ? bellFreqStr.toFloat() : DEFAULT_BELL_FREQ_HZ;
     if (bellFreq < 10.0f || bellFreq > 60.0f) bellFreq = DEFAULT_BELL_FREQ_HZ;
     if (profile.length() == 0) profile = "western_electric_500";
 
-    if (localCa.length() > 0 && localCa.indexOf("-----BEGIN CERTIFICATE-----") != -1) {
-      setLocalCaPem(localCa);
+    if (localCa.length() > 0) {
+      if (!setLocalCaPem(localCa)) {
+        request->send(500, "text/html", "<h3>Storage Error</h3><p>Failed to store Local CA PEM in NVS.</p><a href='/'>Go Back</a>");
+        return;
+      }
     } else if (request->hasArg("local_ca_pem") && localCa.length() == 0) {
       setLocalCaPem("");
+    }
+    if (request->hasArg("ota_pub_b64")) {
+      setOtaSigningPubKey(otaPub);
     }
     saveConfig(ssid, effectivePass, normalizedServer, profile, bellFreq, hookFlash);
 
@@ -378,8 +491,8 @@ void ProvisioningManager::startCaptivePortal() {
     request->send(200, "text/html", successHtml);
 
     // Schedule non-blocking reboot so AsyncTCP flushes HTTP response cleanly
-    m_pendingRestartAt = millis() + 1200;
-    m_restartScheduled = true;
+    m_pendingRestartAt.store(millis() + 1200, std::memory_order_release);
+    m_restartScheduled.store(true, std::memory_order_release);
   });
 
   // Captive Portal Fallback
@@ -389,7 +502,12 @@ void ProvisioningManager::startCaptivePortal() {
 
   m_server->begin();
   Serial.printf("[Provisioning] Captive Portal Started. SSID: '%s' (WPA2 Password: '%s'), IP: 192.168.4.1\n",
-    apName.c_str(), AP_SETUP_PASSWORD);
+    apName.c_str(), apPass.c_str());
+}
+
+DeviceConfig ProvisioningManager::getConfigCopy() const {
+  RecursiveConfigLock lock(m_mutex);
+  return m_config;
 }
 
 void ProvisioningManager::saveConfig(
@@ -400,6 +518,7 @@ void ProvisioningManager::saveConfig(
   float bellFreq,
   bool hookFlash
 ) {
+  RecursiveConfigLock lock(m_mutex);
   m_prefs.putString("wifi_ssid", ssid);
   m_prefs.putString("wifi_pass", pass);
   m_prefs.putString("server_url", serverUrl);
@@ -417,6 +536,7 @@ void ProvisioningManager::saveConfig(
 }
 
 void ProvisioningManager::setDeviceToken(const String& token) {
+  RecursiveConfigLock lock(m_mutex);
   m_config.deviceToken = token;
   if (token.length() > 0) {
     m_prefs.putString("dev_token", token);
@@ -426,6 +546,7 @@ void ProvisioningManager::setDeviceToken(const String& token) {
 }
 
 void ProvisioningManager::setWrappedVmKey(const String& wrappedVmKey) {
+  RecursiveConfigLock lock(m_mutex);
   m_config.wrappedVmKey = wrappedVmKey;
   if (wrappedVmKey.length() > 0) {
     m_prefs.putString("vm_wrap", wrappedVmKey);
@@ -434,80 +555,88 @@ void ProvisioningManager::setWrappedVmKey(const String& wrappedVmKey) {
   }
 }
 
-void ProvisioningManager::setLocalCaPem(const String& pem) {
-  m_config.localCaPem = pem;
-  if (pem.length() > 0) {
-    m_prefs.putString("local_ca_pem", pem);
-  } else {
-    m_prefs.remove("local_ca_pem");
+bool ProvisioningManager::isValidX509Pem(const String& pem) {
+  String clean = pem;
+  clean.trim();
+  if (clean.length() < 64 || clean.length() > 8192 ||
+      clean.indexOf("-----BEGIN CERTIFICATE-----") == -1 ||
+      clean.indexOf("-----END CERTIFICATE-----") == -1) {
+    return false;
   }
+  mbedtls_x509_crt crt;
+  mbedtls_x509_crt_init(&crt);
+  int rc = mbedtls_x509_crt_parse(
+    &crt,
+    reinterpret_cast<const unsigned char*>(clean.c_str()),
+    clean.length() + 1
+  );
+  mbedtls_x509_crt_free(&crt);
+  return rc == 0;
+}
+
+bool ProvisioningManager::setLocalCaPem(const String& pem) {
+  RecursiveConfigLock lock(m_mutex);
+  String clean = pem;
+  clean.trim();
+  if (clean.length() > 0) {
+    if (!isValidX509Pem(clean)) {
+      Serial.println("[Provisioning] Rejected invalid X.509 PEM certificate for local_ca_pem.");
+      return false;
+    }
+    m_prefs.remove("local_ca_pem");
+    size_t written = m_prefs.putBytes("local_ca_pem", clean.c_str(), clean.length());
+    if (written != clean.length()) {
+      Serial.printf("[Provisioning] Failed to write full local_ca_pem blob (%u/%u bytes).\n",
+        (unsigned)written, (unsigned)clean.length());
+      return false;
+    }
+    m_config.localCaPem = clean;
+    return true;
+  }
+  m_config.localCaPem = "";
+  m_prefs.remove("local_ca_pem");
+  return true;
+}
+
+bool ProvisioningManager::setOtaSigningPubKey(const String& pubKeyB64) {
+  RecursiveConfigLock lock(m_mutex);
+  String clean = pubKeyB64;
+  clean.trim();
+  if (clean.length() > 0) {
+    if (!isValidOtaPubKeyB64(clean)) {
+      Serial.println("[Provisioning] Rejected invalid OTA signing P-256 public key.");
+      return false;
+    }
+    m_config.otaSigningPubKeyB64 = clean;
+    m_prefs.putString("ota_pub_b64", clean);
+    return true;
+  }
+  m_config.otaSigningPubKeyB64 = "";
+  m_prefs.remove("ota_pub_b64");
+  return true;
+}
+
+void ProvisioningManager::setCallCodec(const String& codec) {
+  RecursiveConfigLock lock(m_mutex);
+  String clean = codec;
+  clean.trim();
+  if (clean != "auto" && clean != "pcm16" && clean != "ima_adpcm") {
+    clean = "auto";
+  }
+  m_config.callCodec = clean;
+  m_prefs.putString("call_codec", clean);
 }
 
 String ProvisioningManager::buildEffectiveCaBundle() const {
+  RecursiveConfigLock lock(m_mutex);
   if (m_config.localCaPem.length() > 0) {
     return m_config.localCaPem + "\n" + String(FPSTR(DECATONE_PUBLIC_CA_BUNDLE));
   }
   return String(FPSTR(DECATONE_PUBLIC_CA_BUNDLE));
 }
 
-bool ProvisioningManager::fetchAndPinLocalCa(const String& serverBaseUrl) {
-  if (serverBaseUrl.length() < 8 || WiFi.status() != WL_CONNECTED) return false;
-  String caUrl = serverBaseUrl;
-  while (caUrl.endsWith("/")) caUrl = caUrl.substring(0, caUrl.length() - 1);
-  caUrl += "/api/tls/ca.crt";
-
-  Serial.printf("[Provisioning] Fetching Local Root CA from: %s\n", caUrl.c_str());
-
-  HTTPClient http;
-  WiFiClient plainClient;
-  WiFiClientSecure bootstrapClient;
-  bool began = false;
-
-  if (caUrl.startsWith("https://")) {
-    // Explicit one-time TOFU fetch ONLY when NVS local_ca_pem is empty
-    bootstrapClient.setInsecure();
-    began = http.begin(bootstrapClient, caUrl);
-  } else {
-    began = http.begin(plainClient, caUrl);
-  }
-
-  if (!began) return false;
-  http.setTimeout(5000);
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    http.end();
-    return false;
-  }
-
-  String pem = http.getString();
-  http.end();
-  pem.trim();
-
-  if (pem.length() < 120 || pem.length() > 4096 ||
-      pem.indexOf("-----BEGIN CERTIFICATE-----") == -1 ||
-      pem.indexOf("-----END CERTIFICATE-----") == -1) {
-    Serial.println("[Provisioning] Rejecting invalid CA PEM payload from /api/tls/ca.crt");
-    return false;
-  }
-
-  uint8_t digest[32];
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
-  (void)mbedtls_sha256_starts(&ctx, 0);
-  (void)mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(pem.c_str()), pem.length());
-  (void)mbedtls_sha256_finish(&ctx, digest);
-  mbedtls_sha256_free(&ctx);
-
-  char hexFp[65];
-  for (int i = 0; i < 32; i++) snprintf(hexFp + i * 2, 3, "%02x", digest[i]);
-  hexFp[64] = '\0';
-
-  setLocalCaPem(pem);
-  Serial.printf("[Provisioning] Pinned Local Root CA in NVS (PEM SHA-256: %s)\n", hexFp);
-  return true;
-}
-
 void ProvisioningManager::setBellFrequencyHz(float freqHz) {
+  RecursiveConfigLock lock(m_mutex);
   if (freqHz >= 10.0f && freqHz <= 60.0f) {
     m_config.bellFrequencyHz = freqHz;
     m_prefs.putFloat("bell_freq", freqHz);
@@ -515,11 +644,13 @@ void ProvisioningManager::setBellFrequencyHz(float freqHz) {
 }
 
 void ProvisioningManager::setHookFlashEnabled(bool enabled) {
+  RecursiveConfigLock lock(m_mutex);
   m_config.hookFlashEnabled = enabled;
   m_prefs.putBool("hook_flash", enabled);
 }
 
 void ProvisioningManager::setHardwareProfile(const String& profile) {
+  RecursiveConfigLock lock(m_mutex);
   if (profile.length() > 0) {
     m_config.hardwareProfile = profile;
     m_prefs.putString("hw_profile", profile);
@@ -527,22 +658,27 @@ void ProvisioningManager::setHardwareProfile(const String& profile) {
 }
 
 String ProvisioningManager::getDevicePublicKeyBase64() const {
+  RecursiveConfigLock lock(m_mutex);
   return E2eeCryptoManager::base64Encode(m_devPubKey, sizeof(m_devPubKey));
 }
 
 void ProvisioningManager::clearCredentialsPreserveIdentity() {
+  RecursiveConfigLock lock(m_mutex);
   // Explicitly preserve dev_id, dev_priv, and dev_pub across Wi-Fi / factory resets
   m_prefs.remove("wifi_ssid");
   m_prefs.remove("wifi_pass");
   m_prefs.remove("server_url");
   m_prefs.remove("local_ca_pem");
+  m_prefs.remove("ota_pub_b64");
   m_prefs.remove("dev_token");
   m_prefs.remove("vm_wrap");
+  E2eeCryptoManager::clearAllTofuPins();
 
   m_config.wifiSsid = "";
   m_config.wifiPassword = "";
   m_config.serverBaseUrl = "";
   m_config.localCaPem = "";
+  m_config.otaSigningPubKeyB64 = "";
   m_config.deviceToken = "";
   m_config.wrappedVmKey = "";
   m_config.isConfigured = false;
@@ -555,12 +691,13 @@ void ProvisioningManager::resetConfig() {
 }
 
 void ProvisioningManager::update() {
-  if (m_isApMode && m_dnsServer) {
+  if (m_isApMode.load(std::memory_order_acquire) && m_dnsServer) {
     m_dnsServer->processNextRequest();
   }
 
-  if (m_restartScheduled && (int32_t)(millis() - m_pendingRestartAt) >= 0) {
-    m_restartScheduled = false;
+  if (m_restartScheduled.load(std::memory_order_acquire) &&
+      (int32_t)(millis() - m_pendingRestartAt.load(std::memory_order_acquire)) >= 0) {
+    m_restartScheduled.store(false, std::memory_order_release);
     Serial.println("[Provisioning] Rebooting to apply provisioned settings...");
     ESP.restart();
   }

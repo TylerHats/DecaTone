@@ -23,7 +23,9 @@ import {
   softphone,
   SoftphoneCallState,
   SoftphoneSecurityMode,
-  AudioProfileType
+  AudioProfileType,
+  CallCodecType,
+  TofuAlertInfo
 } from '../services/WebAudioSoftphone';
 
 interface WebPhoneModalProps {
@@ -38,10 +40,16 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
   initialNumber = ''
 }) => {
   const { user } = useAuth();
-  const { setWebPhoneModalOpen } = usePhone();
+  const { setWebPhoneModalOpen, setWebPhoneInitialNumber } = usePhone();
 
   useEffect(() => {
     setWebPhoneModalOpen(isOpen);
+    if (!isOpen) {
+      for (const t of inviteTimeoutsRef.current) {
+        clearTimeout(t);
+      }
+      inviteTimeoutsRef.current = [];
+    }
     return () => setWebPhoneModalOpen(false);
   }, [isOpen, setWebPhoneModalOpen]);
 
@@ -73,6 +81,11 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
   const [securityMode, setSecurityMode] = useState<SoftphoneSecurityMode>(() =>
     softphone.getSecurityMode()
   );
+  const [tofuAlert, setTofuAlert] = useState<TofuAlertInfo | null>(() => softphone.getTofuAlert());
+  const [preferredCodec, setPreferredCodecState] = useState<CallCodecType>(() =>
+    softphone.getPreferredCodec()
+  );
+  const [activeCodec, setActiveCodec] = useState<CallCodecType>(() => softphone.getActiveCodec());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -82,8 +95,9 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
   useEffect(() => {
     if (initialNumber) {
       setDialString(initialNumber);
+      setWebPhoneInitialNumber('');
     }
-  }, [initialNumber]);
+  }, [initialNumber, setWebPhoneInitialNumber]);
 
   useEffect(() => {
     const unsubscribe = softphone.subscribe({
@@ -106,6 +120,12 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
       onE2eeEstablished: (code, mode) => {
         setSafetyCode(code);
         setSecurityMode(mode || (code ? 'e2ee_verified' : 'none'));
+      },
+      onTofuAlert: (alert) => {
+        setTofuAlert(alert);
+      },
+      onCodecChange: (codec) => {
+        setActiveCodec(codec);
       },
       onMuteChange: (muted) => {
         setIsMuted(muted);
@@ -277,10 +297,18 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
 
     const targetNumber = dialString.trim();
     setCallInfo({ number: targetNumber, name: `Line ${targetNumber}` });
-    await softphone.call(targetNumber, user?.id);
+    try {
+      await softphone.call(targetNumber, user?.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to place call');
+    }
   };
 
   const handleEndCall = () => {
+    for (const t of inviteTimeoutsRef.current) {
+      clearTimeout(t);
+    }
+    inviteTimeoutsRef.current = [];
     softphone.endCall('hangup');
     setCallState('idle');
     setDialString('');
@@ -513,6 +541,19 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
                   >
                     Safety Code: {safetyCode}
                   </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <button
+                      type="button"
+                      onClick={() => softphone.requestSpokenSafetyWords()}
+                      className="btn btn-sm btn-secondary"
+                      style={{ fontSize: '0.65rem', padding: '1px 7px' }}
+                    >
+                      Speak Safety Code (5)
+                    </button>
+                    <span style={{ fontSize: '0.65rem', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
+                      Codec: {activeCodec.toUpperCase()}
+                    </span>
+                  </div>
                 </div>
               ) : securityMode === 'e2ee_unverified' && safetyCode ? (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.15rem' }}>
@@ -536,6 +577,14 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
                   >
                     Verify Safety Code: {safetyCode}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => softphone.requestSpokenSafetyWords()}
+                    className="btn btn-sm btn-secondary"
+                    style={{ fontSize: '0.65rem', padding: '1px 7px' }}
+                  >
+                    Speak Safety Code (5)
+                  </button>
                 </div>
               ) : (
                 <span
@@ -549,6 +598,38 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
                   <Lock size={12} /> Negotiating E2EE (ECDH P-256)...
                 </span>
               )}
+            </div>
+          )}
+
+          {tofuAlert && (
+            <div
+              style={{
+                marginTop: '0.55rem',
+                padding: '0.5rem 0.65rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(244, 63, 94, 0.16)',
+                border: '1px solid rgba(244, 63, 94, 0.45)',
+                color: '#fecdd3',
+                fontSize: '0.72rem'
+              }}
+            >
+              <div style={{ fontWeight: 700, marginBottom: '0.2rem' }}>
+                TOFU Identity Key Changed ({tofuAlert.peerDeviceId})
+              </div>
+              {tofuAlert.oldFingerprint && tofuAlert.newFingerprint && (
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.68rem', marginBottom: '0.35rem' }}>
+                  Was: {tofuAlert.oldFingerprint.words} ({tofuAlert.oldFingerprint.hex})<br />
+                  Now: {tofuAlert.newFingerprint.words} ({tofuAlert.newFingerprint.hex})
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void softphone.acceptTofuKeyChange(tofuAlert.peerDeviceId)}
+                className="btn btn-sm btn-amber"
+                style={{ fontSize: '0.68rem', padding: '2px 8px' }}
+              >
+                Trust New Key &amp; Resume
+              </button>
             </div>
           )}
         </div>
@@ -604,6 +685,48 @@ export const WebPhoneModal: React.FC<WebPhoneModalProps> = ({
                   }}
                 >
                   {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.5rem',
+              flexWrap: 'wrap'
+            }}
+          >
+            <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+              Audio Codec:
+            </span>
+            <div style={{ display: 'flex', gap: '0.3rem' }}>
+              {[
+                { id: 'auto', label: 'Auto' },
+                { id: 'ima_adpcm', label: 'ADPCM (4x)' },
+                { id: 'opus', label: 'Opus' },
+                { id: 'pcm16', label: 'PCM16' }
+              ].map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => {
+                    setPreferredCodecState(c.id as CallCodecType);
+                    softphone.setPreferredCodec(c.id as CallCodecType);
+                  }}
+                  className="btn btn-sm"
+                  style={{
+                    fontSize: '0.68rem',
+                    padding: '2px 7px',
+                    background: preferredCodec === c.id ? 'var(--accent-cyan)' : 'transparent',
+                    color: preferredCodec === c.id ? '#0f172a' : 'var(--text-muted)',
+                    border: `1px solid ${preferredCodec === c.id ? 'var(--accent-cyan)' : 'var(--border-subtle)'}`,
+                    fontWeight: preferredCodec === c.id ? 700 : 500
+                  }}
+                >
+                  {c.label}
                 </button>
               ))}
             </div>

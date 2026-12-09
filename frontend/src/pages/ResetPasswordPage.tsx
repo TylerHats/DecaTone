@@ -136,6 +136,7 @@ export const ResetPasswordPage: React.FC = () => {
       setPreservedVault(usedRecovery);
       setSuccess(true);
     } catch (err: any) {
+      clearUnlockedKey();
       setError(err.message || 'Something went wrong');
     } finally {
       setSubmitting(false);

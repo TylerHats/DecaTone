@@ -52,6 +52,23 @@ export function parseTrustProxyValue(raw: string | undefined | null): boolean | 
   return val;
 }
 
+function generateRsa2048KeyPairAsync(): Promise<{ publicKeyPem: string; privateKeyPem: string }> {
+  return new Promise((resolve, reject) => {
+    crypto.generateKeyPair(
+      'rsa',
+      {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs1', format: 'pem' }
+      },
+      (err, publicKeyPem, privateKeyPem) => {
+        if (err) return reject(err);
+        resolve({ publicKeyPem, privateKeyPem });
+      }
+    );
+  });
+}
+
 function getLocalLanAddresses(): { ips: string[]; hostnames: string[] } {
   const ips = new Set<string>(['127.0.0.1']);
   const hostnames = new Set<string>(['localhost', '*.local']);
@@ -102,12 +119,20 @@ function parseCertificateDates(pemPath: string): { validTo: string; daysRemainin
   }
 }
 
+/** Generates a positive 16-byte X.509 serial hex string with MSB cleared per RFC 5280. */
+export function generatePositiveSerialHex(): string {
+  const bytes = crypto.randomBytes(16);
+  bytes[0] = (bytes[0] & 0x7f) || 0x01;
+  return bytes.toString('hex');
+}
+
 class TlsManagerService {
   private expressApp: Express | null = null;
   private liveServer: http.Server | https.Server | null = null;
   private activeIsHttps = false;
   private acmeHttpServer: http.Server | null = null;
   private activeChallenges = new Map<string, string>();
+  private acmeConfiguredDomain: string | null = null;
   private acmeLastError: string | null = null;
   private acmeRenewing = false;
   private acmeChallengePortBound = false;
@@ -213,9 +238,10 @@ class TlsManagerService {
           res.end('Not found');
           return;
         }
-        const hostHeader = String(req.headers.host || '').split(':')[0];
-        if (hostHeader && this.activeIsHttps) {
-          res.writeHead(301, { Location: `https://${hostHeader}${urlPath}` });
+        const rawPath = req.url || '/';
+        const safePath = rawPath.startsWith('/') && !rawPath.startsWith('//') ? rawPath : '/';
+        if (this.acmeConfiguredDomain && this.activeIsHttps) {
+          res.writeHead(301, { Location: `https://${this.acmeConfiguredDomain}${safePath}` });
           res.end();
         } else {
           res.writeHead(404);
@@ -227,7 +253,7 @@ class TlsManagerService {
         this.acmeChallengePortBound = false;
         const msg =
           err?.code === 'EACCES'
-            ? `Port ${listenPort} requires elevated privileges (or map -p 80:80 in Docker / forward external 80 -> ${appPort}).`
+            ? `Port ${listenPort} requires elevated privileges (use ACME_HTTP_PORT=8080 with -p 80:8080 in Docker or grant CAP_NET_BIND_SERVICE).`
             : err?.code === 'EADDRINUSE'
             ? `Port ${listenPort} is already in use by another process.`
             : err?.message || `Failed to bind ACME challenge port ${listenPort}`;
@@ -254,15 +280,16 @@ class TlsManagerService {
 
   /**
    * Generates or reloads the persistent 10-year Local Root CA and SAN leaf certificate
+   * using async native OpenSSL key generation so VoIP audio never stalls.
    */
-  public ensureLocalCaAndLeafCertificates(customHostsCsv?: string): {
+  public async ensureLocalCaAndLeafCertificates(customHostsCsv?: string): Promise<{
     caCertPem: string;
     leafCertPem: string;
     leafKeyPem: string;
     fingerprintSha256: string;
     hosts: string[];
     regeneratedLeaf: boolean;
-  } {
+  }> {
     ensureTlsSubdirs();
     const pki = forge.pki;
 
@@ -271,14 +298,18 @@ class TlsManagerService {
     let caKey: forge.pki.rsa.PrivateKey;
 
     if (fs.existsSync(LOCAL_CA_CERT_PATH) && fs.existsSync(LOCAL_CA_KEY_PATH)) {
-      caCert = pki.certificateFromPem(fs.readFileSync(LOCAL_CA_CERT_PATH, 'utf8'));
-      caKey = pki.privateKeyFromPem(fs.readFileSync(LOCAL_CA_KEY_PATH, 'utf8')) as forge.pki.rsa.PrivateKey;
+      const [caCertRaw, caKeyRaw] = await Promise.all([
+        fs.promises.readFile(LOCAL_CA_CERT_PATH, 'utf8'),
+        fs.promises.readFile(LOCAL_CA_KEY_PATH, 'utf8')
+      ]);
+      caCert = pki.certificateFromPem(caCertRaw);
+      caKey = pki.privateKeyFromPem(caKeyRaw) as forge.pki.rsa.PrivateKey;
     } else {
-      const caKeys = pki.rsa.generateKeyPair(2048);
-      caKey = caKeys.privateKey;
+      const caPair = await generateRsa2048KeyPairAsync();
+      caKey = pki.privateKeyFromPem(caPair.privateKeyPem) as forge.pki.rsa.PrivateKey;
       caCert = pki.createCertificate();
-      caCert.publicKey = caKeys.publicKey;
-      caCert.serialNumber = crypto.randomBytes(16).toString('hex');
+      caCert.publicKey = pki.publicKeyFromPem(caPair.publicKeyPem);
+      caCert.serialNumber = generatePositiveSerialHex();
       const now = new Date();
       caCert.validity.notBefore = new Date(now.getTime() - 5 * 60 * 1000);
       caCert.validity.notAfter = new Date(now.getTime() + 3650 * 24 * 60 * 60 * 1000);
@@ -296,11 +327,11 @@ class TlsManagerService {
       ]);
       caCert.sign(caKey, forge.md.sha256.create());
 
-      fs.writeFileSync(LOCAL_CA_KEY_PATH, pki.privateKeyToPem(caKey), { mode: 0o600 });
-      fs.writeFileSync(LOCAL_CA_CERT_PATH, pki.certificateToPem(caCert), { mode: 0o644 });
+      await fs.promises.writeFile(LOCAL_CA_KEY_PATH, caPair.privateKeyPem, { mode: 0o600 });
+      await fs.promises.writeFile(LOCAL_CA_CERT_PATH, pki.certificateToPem(caCert), { mode: 0o644 });
     }
 
-    const caCertPem = fs.readFileSync(LOCAL_CA_CERT_PATH, 'utf8');
+    const caCertPem = await fs.promises.readFile(LOCAL_CA_CERT_PATH, 'utf8');
     const fingerprintSha256 = new crypto.X509Certificate(caCertPem).fingerprint256;
 
     // 2. Gather current LAN SAN hostnames & IPs
@@ -327,7 +358,7 @@ class TlsManagerService {
         needLeafRegen = true;
       }
       try {
-        const prevHosts = JSON.parse(fs.readFileSync(LOCAL_LEAF_HOSTS_META_PATH, 'utf8'));
+        const prevHosts = JSON.parse(await fs.promises.readFile(LOCAL_LEAF_HOSTS_META_PATH, 'utf8'));
         if (!Array.isArray(prevHosts) || JSON.stringify(prevHosts) !== JSON.stringify(combinedHosts)) {
           needLeafRegen = true;
         }
@@ -337,13 +368,13 @@ class TlsManagerService {
     }
 
     if (needLeafRegen) {
-      const leafKeys = pki.rsa.generateKeyPair(2048);
+      const leafPair = await generateRsa2048KeyPairAsync();
       const leafCert = pki.createCertificate();
-      leafCert.publicKey = leafKeys.publicKey;
-      leafCert.serialNumber = crypto.randomBytes(16).toString('hex');
+      leafCert.publicKey = pki.publicKeyFromPem(leafPair.publicKeyPem);
+      leafCert.serialNumber = generatePositiveSerialHex();
       const now = new Date();
       leafCert.validity.notBefore = new Date(now.getTime() - 5 * 60 * 1000);
-      leafCert.validity.notAfter = new Date(now.getTime() + 800 * 24 * 60 * 60 * 1000);
+      leafCert.validity.notAfter = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
 
       const primaryCn = customEntries[0] || ipSet.values().next().value || 'localhost';
       leafCert.setSubject([
@@ -365,30 +396,34 @@ class TlsManagerService {
       ]);
       leafCert.sign(caKey, forge.md.sha256.create());
 
-      const leafKeyPem = pki.privateKeyToPem(leafKeys.privateKey);
       const fullChainPem = pki.certificateToPem(leafCert) + '\n' + caCertPem;
-      fs.writeFileSync(LOCAL_LEAF_KEY_PATH, leafKeyPem, { mode: 0o600 });
-      fs.writeFileSync(LOCAL_LEAF_CERT_PATH, fullChainPem, { mode: 0o644 });
-      fs.writeFileSync(LOCAL_LEAF_HOSTS_META_PATH, JSON.stringify(combinedHosts), { mode: 0o644 });
+      await fs.promises.writeFile(LOCAL_LEAF_KEY_PATH, leafPair.privateKeyPem, { mode: 0o600 });
+      await fs.promises.writeFile(LOCAL_LEAF_CERT_PATH, fullChainPem, { mode: 0o644 });
+      await fs.promises.writeFile(LOCAL_LEAF_HOSTS_META_PATH, JSON.stringify(combinedHosts), { mode: 0o644 });
     }
+
+    const [leafCertPem, leafKeyPem] = await Promise.all([
+      fs.promises.readFile(LOCAL_LEAF_CERT_PATH, 'utf8'),
+      fs.promises.readFile(LOCAL_LEAF_KEY_PATH, 'utf8')
+    ]);
 
     return {
       caCertPem,
-      leafCertPem: fs.readFileSync(LOCAL_LEAF_CERT_PATH, 'utf8'),
-      leafKeyPem: fs.readFileSync(LOCAL_LEAF_KEY_PATH, 'utf8'),
+      leafCertPem,
+      leafKeyPem,
       fingerprintSha256,
       hosts: combinedHosts,
       regeneratedLeaf: needLeafRegen
     };
   }
 
-  public regenerateLocalCa(customHostsCsv?: string) {
+  public async regenerateLocalCa(customHostsCsv?: string) {
     ensureTlsSubdirs();
     for (const p of [LOCAL_CA_CERT_PATH, LOCAL_CA_KEY_PATH, LOCAL_LEAF_CERT_PATH, LOCAL_LEAF_KEY_PATH, LOCAL_LEAF_HOSTS_META_PATH]) {
       try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
     }
-    const result = this.ensureLocalCaAndLeafCertificates(customHostsCsv);
-    this.reloadCertificates();
+    const result = await this.ensureLocalCaAndLeafCertificates(customHostsCsv);
+    await this.reloadCertificates();
     return result;
   }
 
@@ -430,9 +465,16 @@ class TlsManagerService {
       throw new Error('A valid contact email address is required for Let\'s Encrypt registration.');
     }
 
+    this.acmeConfiguredDomain = cleanDomain;
+
     if (!opts.force && fs.existsSync(ACME_CERT_PATH) && fs.existsSync(ACME_KEY_PATH)) {
       const existing = parseCertificateDates(ACME_CERT_PATH);
-      if (existing && existing.daysRemaining >= 30 && existing.subject.toLowerCase().includes(cleanDomain)) {
+      let hostMatches = false;
+      try {
+        const certObj = new crypto.X509Certificate(fs.readFileSync(ACME_CERT_PATH));
+        hostMatches = Boolean(certObj.checkHost(cleanDomain));
+      } catch {}
+      if (existing && existing.daysRemaining >= 30 && hostMatches) {
         return {
           renewed: false,
           expiresAt: existing.validTo,
@@ -491,7 +533,7 @@ class TlsManagerService {
       fs.writeFileSync(ACME_CERT_PATH, certChain, { mode: 0o644 });
 
       const info = parseCertificateDates(ACME_CERT_PATH);
-      this.reloadCertificates();
+      await this.reloadCertificates();
       console.log(`[TLS ACME] ✅ Obtained Let's Encrypt certificate for ${cleanDomain} (expires ${info?.validTo})`);
 
       return {
@@ -558,7 +600,7 @@ class TlsManagerService {
     }
 
     if (mode === 'local_ca') {
-      const local = this.ensureLocalCaAndLeafCertificates(map['tls_local_ca_hosts']);
+      const local = await this.ensureLocalCaAndLeafCertificates(map['tls_local_ca_hosts']);
       return {
         cert: Buffer.from(local.leafCertPem, 'utf8'),
         key: Buffer.from(local.leafKeyPem, 'utf8'),
@@ -586,6 +628,10 @@ class TlsManagerService {
     this.initialBootMode = await this.getEffectiveMode();
 
     const mode = this.initialBootMode;
+    const map = await this.getSettingsMap();
+    if (map['tls_acme_domain'] && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(map['tls_acme_domain'].trim())) {
+      this.acmeConfiguredDomain = map['tls_acme_domain'].trim().toLowerCase();
+    }
     if (mode === 'acme') {
       this.ensureAcmeChallengeHttpServer().catch(() => {});
     }
@@ -611,7 +657,7 @@ class TlsManagerService {
         force: false
       });
     } else if (mode === 'local_ca') {
-      const res = this.ensureLocalCaAndLeafCertificates(map['tls_local_ca_hosts']);
+      const res = await this.ensureLocalCaAndLeafCertificates(map['tls_local_ca_hosts']);
       if (res.regeneratedLeaf) {
         await this.reloadCertificates();
       }
@@ -741,7 +787,7 @@ class TlsManagerService {
         this.stopAcmeChallengeHttpServer();
       } else if (params.mode === 'local_ca') {
         const map = await this.getSettingsMap();
-        this.ensureLocalCaAndLeafCertificates(params.localCaHosts ?? map['tls_local_ca_hosts']);
+        await this.ensureLocalCaAndLeafCertificates(params.localCaHosts ?? map['tls_local_ca_hosts']);
         await this.reloadCertificates();
       } else if (params.mode === 'acme') {
         await this.ensureAcmeChallengeHttpServer();

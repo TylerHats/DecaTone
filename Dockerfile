@@ -35,14 +35,17 @@ FROM node:22-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4000
+ENV ACME_HTTP_PORT=8080
 ENV DATA_DIR=/app/backend/data
 ENV UPLOADS_DIR=/app/backend/uploads
 
-# Install runtime dependencies for local offline TTS (Piper/Kokoro/eSpeak-NG), audio transcoding, TLS CAs, and healthcheck,
+# Install runtime dependencies for local offline TTS (Piper/Kokoro/eSpeak-NG), audio transcoding, TLS CAs, capability tools, and healthcheck,
 # and remove bundled npm/npx CLI to minimize attack surface
 RUN apt-get update && \
     apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends ffmpeg espeak-ng ca-certificates curl && \
+    apt-get install -y --no-install-recommends espeak-ng ca-certificates curl libcap2-bin && \
+    setcap 'cap_net_bind_service=+ep' "$(readlink -f /usr/local/bin/node)" && \
+    apt-get purge -y --auto-remove libcap2-bin && \
     rm -rf /var/lib/apt/lists/* && \
     rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /root/.npm /root/.node-gyp
 
@@ -70,9 +73,9 @@ RUN mkdir -p /app/backend/data \
 
 USER node
 
-EXPOSE 4000
+EXPOSE 4000 8080
 
 HEALTHCHECK --interval=30s --timeout=5s \
-  CMD curl -fsSk http://127.0.0.1:4000/api/health || curl -fsSk https://127.0.0.1:4000/api/health || exit 1
+  CMD sh -c 'curl -fsSk "http://127.0.0.1:${PORT:-4000}/api/health" || curl -fsSk "https://127.0.0.1:${PORT:-4000}/api/health" || exit 1'
 
 CMD ["node", "backend/dist/server.js"]

@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { execute, query, queryOne } from '../db/connection';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/authMiddleware';
+import { resolveUserByDialedNumber } from '../services/phoneAllocationService';
 
 const router = Router();
 router.use(authenticateToken);
@@ -142,10 +143,23 @@ router.post('/request', async (req: AuthenticatedRequest, res: Response) => {
     }
 
     const cleanTarget = String(target).trim();
-    const targetUser = await queryOne<any>(
-      'SELECT id, username, display_name, phone_number FROM users WHERE (username = ? OR phone_number = ?) COLLATE NOCASE',
-      [cleanTarget, cleanTarget]
+    let targetUser = await queryOne<any>(
+      'SELECT id, username, display_name, phone_number FROM users WHERE username = ? COLLATE NOCASE',
+      [cleanTarget]
     );
+
+    if (!targetUser) {
+      const caller = await queryOne<{ area_code: string | null }>('SELECT area_code FROM users WHERE id = ?', [
+        req.user!.id
+      ]);
+      const resolved = await resolveUserByDialedNumber(cleanTarget, caller?.area_code);
+      if (resolved.ambiguous) {
+        return res.status(400).json({
+          error: 'Multiple users share that local extension across area codes. Please enter the full area code + extension.'
+        });
+      }
+      targetUser = resolved.user;
+    }
 
     if (!targetUser) {
       return res.status(404).json({ error: 'User not found' });
@@ -273,9 +287,10 @@ router.get('/search', async (req: AuthenticatedRequest, res: Response) => {
     const users = await query<any>(
       `SELECT id, username, display_name, phone_number, area_code, avatar_url
        FROM users
-       WHERE (username LIKE ? OR display_name LIKE ? OR phone_number LIKE ?) AND id != ? AND is_disabled = 0
+       WHERE (username LIKE ? OR display_name LIKE ? OR phone_number LIKE ? OR (COALESCE(area_code, '') || phone_number) LIKE ?)
+         AND id != ? AND is_disabled = 0
        LIMIT 20`,
-      [term, term, term, req.user!.id]
+      [term, term, term, term, req.user!.id]
     );
 
     return res.json({ users });

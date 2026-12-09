@@ -7,6 +7,7 @@ import {
   restoreVaultFromIndexedDb,
   unlockPrivateKeyWithPassword
 } from '../services/e2eeCrypto';
+import { softphone } from '../services/WebAudioSoftphone';
 
 export interface User {
   id: number;
@@ -137,6 +138,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsVaultUnlocked(isPrivateKeyUnlocked());
         return normalized;
       } else {
+        softphone.destroy();
         clearUnlockedKey();
         setUser(null);
         setIsVaultUnlocked(false);
@@ -184,18 +186,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           credentials: 'include',
           body: JSON.stringify(generated)
         });
-        if (putRes.ok) {
-          updatedUser = {
-            ...updatedUser,
-            encryptionPublicKey: generated.encryptionPublicKey,
-            encryptedPrivateKey: generated.encryptedPrivateKey,
-            keySalt: generated.keySalt
-          };
+        if (!putRes.ok) {
+          throw new Error('Failed to save generated encryption keys');
         }
+        updatedUser = {
+          ...updatedUser,
+          encryptionPublicKey: generated.encryptionPublicKey,
+          encryptedPrivateKey: generated.encryptedPrivateKey,
+          keySalt: generated.keySalt
+        };
+        setIsVaultUnlocked(true);
       } catch (err) {
+        clearUnlockedKey();
+        setIsVaultUnlocked(false);
         console.warn('Could not upload generated encryption keys:', err);
       }
-      setIsVaultUnlocked(true);
     }
 
     return updatedUser;
@@ -212,6 +217,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loginWithCredentials = useCallback(
     async (username: string, password: string): Promise<User> => {
+      softphone.destroy();
+      clearUnlockedKey();
+      setIsVaultUnlocked(false);
       purgeLegacyStorageKeys();
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -275,6 +283,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const logout = useCallback(async () => {
+    softphone.destroy();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',

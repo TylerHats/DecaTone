@@ -7,6 +7,7 @@ import { FIRMWARE_DIR, REPO_ROOT } from '../config/paths';
 import { execute, query, queryOne } from '../db/connection';
 import { runMigrations } from '../db/migrations';
 import { phoneSwitchService } from './phoneSwitchService';
+import { getCachedFirmwareSha256, getEffectiveFirmwareSignature, normalizeFirmwareVersion } from './firmwareCache';
 
 const REPO_OWNER = 'TylerHats';
 const REPO_NAME = 'DecaTone';
@@ -14,6 +15,20 @@ const REPO_NAME = 'DecaTone';
 // Track last OTA auto-dispatch per device so we don't re-push every 15 minutes
 const lastDeviceOtaDispatch: Map<string, { version: string; dispatchedAt: number }> = new Map();
 let isServerUpdateRunning = false;
+
+export function isSelfUpdateInProgress(): boolean {
+  return isServerUpdateRunning;
+}
+
+export function tryAcquireSelfUpdateLock(): boolean {
+  if (isServerUpdateRunning) return false;
+  isServerUpdateRunning = true;
+  return true;
+}
+
+export function releaseSelfUpdateLock(): void {
+  isServerUpdateRunning = false;
+}
 
 export function detectDockerEnvironment(): boolean {
   if (fs.existsSync('/.dockerenv')) return true;
@@ -54,11 +69,11 @@ export async function performGitAndBuildUpdate(channel: string, targetVersion?: 
     await execAsync('git reset --hard origin/main', REPO_ROOT, 60000);
   } else {
     const safeTag = String(targetVersion || '').trim();
-    if (!safeTag || !/^[a-zA-Z0-9._\-+]+$/.test(safeTag)) {
+    if (!safeTag || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(safeTag)) {
       throw new Error(`Refusing bare-metal update without valid release tag for channel '${channel}'.`);
     }
     await execAsync('git fetch --tags origin', REPO_ROOT, 60000);
-    await execAsync(`git checkout --force ${safeTag}`, REPO_ROOT, 60000);
+    await execAsync(`git checkout --force ${safeTag} --`, REPO_ROOT, 60000);
   }
 
   await execAsync('npm run setup', REPO_ROOT, 240000, buildEnv);
@@ -162,13 +177,18 @@ async function checkAndRunPhoneOtaUpdates(nowDate: Date): Promise<void> {
   if (!defaultVersion) return;
 
   const binaryUrl = binUrlRow?.value || '/api/firmware/download/latest';
-  const sha256 = computeFirmwareSha256(binPath);
+  const sha256 = await getCachedFirmwareSha256(binPath);
   if (!sha256) return;
+  const sigRow = await queryOne<{ value: string }>(
+    'SELECT value FROM system_settings WHERE key = ?',
+    ['firmware_latest_signature']
+  );
 
   const onlineIdlePhones = await query<any>(
     `SELECT device_id, firmware_version, ota_auto_update_enabled, ota_update_time, ota_update_channel
      FROM phones
-     WHERE is_online = 1
+     WHERE user_id IS NOT NULL
+       AND is_online = 1
        AND COALESCE(ota_auto_update_enabled, 1) = 1
        AND COALESCE(call_state, 'idle') = 'idle'
        AND COALESCE(hook_state, 'on_hook') = 'on_hook'`
@@ -190,12 +210,12 @@ async function checkAndRunPhoneOtaUpdates(nowDate: Date): Promise<void> {
       targetVersion = channelCache.get(phoneChannel) || defaultVersion;
     }
 
-    const devVersion = (phone.firmware_version || '').replace(/^v/i, '').trim();
-    const targetNorm = targetVersion.replace(/^v/i, '').trim();
+    const devVersion = normalizeFirmwareVersion(phone.firmware_version || '');
+    const targetNorm = normalizeFirmwareVersion(targetVersion);
     if (!targetNorm || devVersion === targetNorm) continue;
 
     // Only dispatch when the server's locally hosted binary actually matches the phone's target version
-    const hostedNorm = defaultVersion.replace(/^v/i, '').trim();
+    const hostedNorm = normalizeFirmwareVersion(defaultVersion);
     if (hostedNorm !== targetNorm) continue;
 
     if (!isWithinTimeWindow(phone.ota_update_time || '03:00', nowDate, 45)) {
@@ -203,19 +223,21 @@ async function checkAndRunPhoneOtaUpdates(nowDate: Date): Promise<void> {
     }
 
     const prev = lastDeviceOtaDispatch.get(phone.device_id);
-    if (prev && prev.version === targetVersion && nowMs - prev.dispatchedAt < 20 * 60 * 60 * 1000) {
+    if (prev && prev.version === targetNorm && nowMs - prev.dispatchedAt < 20 * 60 * 60 * 1000) {
       continue;
     }
 
-    lastDeviceOtaDispatch.set(phone.device_id, { version: targetVersion, dispatchedAt: nowMs });
+    const signature = getEffectiveFirmwareSignature(targetNorm, sha256, sigRow?.value);
+    lastDeviceOtaDispatch.set(phone.device_id, { version: targetNorm, dispatchedAt: nowMs });
     phoneSwitchService.sendToDevice(phone.device_id, {
       type: 'ota_available',
-      version: targetVersion,
+      version: targetNorm,
       binaryUrl,
       downloadUrl: binaryUrl,
-      sha256
+      sha256,
+      signature
     });
-    console.log(`[AutoUpdate] Dispatched scheduled OTA v${targetVersion} (${phoneChannel}) to idle phone ${phone.device_id}`);
+    console.log(`[AutoUpdate] Dispatched scheduled OTA v${targetNorm} (${phoneChannel}) to idle phone ${phone.device_id}`);
   }
 }
 
@@ -249,7 +271,7 @@ async function checkAndRunServerAutoUpdate(nowDate: Date): Promise<void> {
   if (nowDate.getTime() - lastCheckAt < minGapMs) return;
 
   const channel = map['server_auto_update_channel'] || map['update_channel'] || 'stable';
-  const installedVersion = map['installed_version'] || '1.3.0';
+  const installedVersion = map['installed_version'] || '1.4.0';
   const targetVersion = await resolveChannelTargetVersion(channel, '');
 
   await execute(

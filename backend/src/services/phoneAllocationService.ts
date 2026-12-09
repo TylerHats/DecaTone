@@ -129,6 +129,79 @@ export async function isNumberAvailable(phoneNumber: string, areaCode?: string |
   return (row?.count || 0) === 0;
 }
 
+/**
+ * Generates a cryptographically random non-zero-leading numeric string of the exact length
+ * without exceeding Node's 48-bit crypto.randomInt range (safe for up to 15+ digits).
+ */
+export function generateRandomDigits(length: number): string {
+  const cleanLen = Math.max(1, Math.min(32, Math.floor(length)));
+  let out = String(crypto.randomInt(1, 10));
+  for (let i = 1; i < cleanLen; i++) {
+    out += String(crypto.randomInt(0, 10));
+  }
+  return out;
+}
+
+/**
+ * Resolves a dialed extension string against composite (area_code, phone_number) uniqueness:
+ * 1. Exact full composite match (area_code || phone_number)
+ * 2. Caller's own area code + local phone_number
+ * 3. Unscoped (NULL / '') phone_number
+ * 4. Unique global fallback if only one user holds that local phone_number
+ */
+export async function resolveUserByDialedNumber(
+  rawDialed: string,
+  callerAreaCode?: string | null
+): Promise<{ user: any | null; ambiguous: boolean }> {
+  const clean = String(rawDialed || '')
+    .trim()
+    .replace(/[\s\-()]+/g, '');
+  if (!clean || !/^\d+$/.test(clean)) {
+    return { user: null, ambiguous: false };
+  }
+
+  // 1. Exact composite area_code + phone_number match
+  const exactComposite = await queryOne<any>(
+    "SELECT * FROM users WHERE area_code IS NOT NULL AND area_code != '' AND (area_code || phone_number) = ? LIMIT 1",
+    [clean]
+  );
+  if (exactComposite) {
+    return { user: exactComposite, ambiguous: false };
+  }
+
+  // 2. Local match within the caller's own area code
+  const cleanArea = callerAreaCode ? String(callerAreaCode).trim() : '';
+  if (cleanArea) {
+    const sameArea = await queryOne<any>(
+      "SELECT * FROM users WHERE phone_number = ? AND COALESCE(area_code, '') = ? LIMIT 1",
+      [clean, cleanArea]
+    );
+    if (sameArea) {
+      return { user: sameArea, ambiguous: false };
+    }
+  }
+
+  // 3. No-area-code match
+  const unscoped = await queryOne<any>(
+    "SELECT * FROM users WHERE phone_number = ? AND (area_code IS NULL OR area_code = '') LIMIT 1",
+    [clean]
+  );
+  if (unscoped) {
+    return { user: unscoped, ambiguous: false };
+  }
+
+  // 4. Unambiguous single-match fallback across area codes
+  const candidates = await query<any>('SELECT * FROM users WHERE phone_number = ? LIMIT 2', [clean]);
+  if (candidates.length === 1) {
+    return { user: candidates[0], ambiguous: false };
+  }
+  if (candidates.length > 1) {
+    return { user: null, ambiguous: true };
+  }
+
+  return { user: null, ambiguous: false };
+}
+
 export async function generateAvailableNumber(
   config: PhoneConfig,
   preferredAreaCode?: string | null
@@ -152,30 +225,38 @@ export async function generateAvailableNumber(
       );
   const occupied = new Set(existingRows.map((r) => String(r.phone_number || '').trim()));
 
-  // Mode 1: Fixed Random (when min === max)
+  // Mode 1: Fixed Random (when min === max), BigInt/digit-safe up to 15+ digits
   if (config.assignmentMode === 'fixed_random' && isFixedLength) {
-    const minVal = Math.pow(10, minLen - 1);
-    const maxVal = Math.pow(10, minLen) - 1;
-
     for (let attempts = 0; attempts < 500; attempts++) {
-      const candidate = String(crypto.randomInt(minVal, maxVal + 1));
+      const candidate = generateRandomDigits(minLen);
       if (!isReservedNumberOrPrefix(candidate) && !occupied.has(candidate)) {
         return { phoneNumber: candidate, areaCode: targetAreaCode };
       }
     }
   }
 
-  // Mode 2: Sequential Allocation (starting from 10...0 at minLength)
-  const minStart = Math.pow(10, minLen - 1);
-  const maxEnd = Math.pow(10, maxLen) - 1;
+  // Mode 2: Sequential Allocation (BigInt-safe for 2–15 digit dial plans)
+  const minStart = 10n ** BigInt(minLen - 1);
+  const maxEnd = 10n ** BigInt(maxLen) - 1n;
+  const maxSeqChecks = 50000;
+  let checked = 0;
 
-  for (let candidateNum = minStart; candidateNum <= maxEnd; candidateNum++) {
-    const candidate = String(candidateNum);
+  for (let candidateNum = minStart; candidateNum <= maxEnd && checked < maxSeqChecks; candidateNum++) {
+    const candidate = candidateNum.toString();
+    checked++;
     if (!isReservedNumberOrPrefix(candidate) && !occupied.has(candidate)) {
       return { phoneNumber: candidate, areaCode: targetAreaCode };
     }
   }
 
-  const fallback = '2' + String(Date.now()).slice(-(minLen - 1));
+  // Fallback random within length bounds if sequential window was exhausted
+  for (let attempts = 0; attempts < 500; attempts++) {
+    const candidate = generateRandomDigits(minLen);
+    if (!isReservedNumberOrPrefix(candidate) && !occupied.has(candidate)) {
+      return { phoneNumber: candidate, areaCode: targetAreaCode };
+    }
+  }
+
+  const fallback = '2' + generateRandomDigits(Math.max(1, minLen - 1));
   return { phoneNumber: fallback, areaCode: targetAreaCode };
 }

@@ -39,11 +39,14 @@ class AcousticCalibrationService {
     }
   }
 
+  private activeSweeps = new Map<string, number>();
+
   private waitForDeviceSample(deviceId: string, freq: number, timeoutMs = 1100): Promise<number | null> {
     const existing = this.pendingSampleWaiters.get(deviceId);
     if (existing) {
       clearTimeout(existing.timer);
       this.pendingSampleWaiters.delete(deviceId);
+      existing.resolve(null);
     }
 
     return new Promise((resolve) => {
@@ -70,6 +73,9 @@ class AcousticCalibrationService {
     phoneWs: WebSocket,
     onProgress?: (progress: { freq: number; percent: number }) => void
   ): Promise<CalibrationResult> {
+    const sweepToken = Date.now() + Math.random();
+    this.activeSweeps.set(deviceId, sweepToken);
+
     const sweepFrequencies: number[] = [];
     for (let f = 15.0; f <= 35.0; f += 1.0) {
       sweepFrequencies.push(parseFloat(f.toFixed(1)));
@@ -87,6 +93,9 @@ class AcousticCalibrationService {
 
     try {
       for (let i = 0; i < sweepFrequencies.length; i++) {
+        if (this.activeSweeps.get(deviceId) !== sweepToken || !phoneWs || phoneWs.readyState !== WebSocket.OPEN) {
+          break;
+        }
         const freq = sweepFrequencies[i];
         const percent = Math.round(((i + 1) / sweepFrequencies.length) * 100);
         onProgress?.({ freq, percent });
@@ -165,12 +174,12 @@ class AcousticCalibrationService {
 
     const optimalFreq = peakPoint.frequency;
 
-    await execute(
-      'UPDATE phones SET bell_frequency_hz = ? WHERE device_id = ?',
-      [optimalFreq, deviceId]
-    );
+    if (this.activeSweeps.get(deviceId) === sweepToken && phoneWs && phoneWs.readyState === WebSocket.OPEN) {
+      await execute(
+        'UPDATE phones SET bell_frequency_hz = ? WHERE device_id = ?',
+        [optimalFreq, deviceId]
+      );
 
-    if (phoneWs && phoneWs.readyState === WebSocket.OPEN) {
       phoneWs.send(
         JSON.stringify({
           type: 'update_settings',
@@ -183,7 +192,12 @@ class AcousticCalibrationService {
         undefined,
         { cache: false }
       );
-      await serviceLinesService.startRawPcmPlaybackSession(deviceId, outroSpeech, phoneWs);
+      if (this.activeSweeps.get(deviceId) === sweepToken && phoneWs.readyState === WebSocket.OPEN) {
+        await serviceLinesService.startRawPcmPlaybackSession(deviceId, outroSpeech, phoneWs);
+      }
+    }
+    if (this.activeSweeps.get(deviceId) === sweepToken) {
+      this.activeSweeps.delete(deviceId);
     }
 
     return {

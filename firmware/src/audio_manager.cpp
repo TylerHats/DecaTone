@@ -17,11 +17,51 @@ static constexpr float TARGET_RMS_INBOUND = 4125.0f;
 static constexpr float TARGET_RMS_MIC = 4500.0f;
 static constexpr float NOISE_GATE_THRESHOLD = 300.0f;
 
-static inline float stepOscillator(float& phase, float freqHz) {
-  float val = sinf(phase);
-  phase += TWO_PI_F * freqHz * INV_SAMPLE_RATE;
-  if (phase >= TWO_PI_F) phase -= TWO_PI_F;
-  return val;
+// 513-entry 15-bit signed sine wavetable (entries 0..512 cover 0..2*pi inclusive for branchless linear interp)
+static const int16_t kSineTable[513] = {
+      0,    402,    804,   1206,   1608,   2010,   2411,   2811,   3212,   3612,   4011,   4410,   4808,   5205,   5602,   5998,
+   6393,   6786,   7179,   7571,   7962,   8351,   8739,   9126,   9512,   9896,  10278,  10659,  11039,  11417,  11793,  12167,
+  12539,  12910,  13279,  13645,  14010,  14372,  14732,  15090,  15446,  15800,  16151,  16499,  16846,  17189,  17530,  17869,
+  18204,  18537,  18868,  19195,  19519,  19841,  20159,  20475,  20787,  21096,  21403,  21705,  22005,  22301,  22594,  22884,
+  23170,  23452,  23731,  24007,  24279,  24547,  24811,  25072,  25329,  25582,  25832,  26077,  26319,  26556,  26790,  27019,
+  27245,  27466,  27683,  27896,  28105,  28310,  28510,  28706,  28898,  29085,  29268,  29447,  29621,  29791,  29956,  30117,
+  30273,  30424,  30571,  30714,  30852,  30985,  31113,  31237,  31356,  31470,  31580,  31685,  31785,  31880,  31971,  32057,
+  32137,  32213,  32285,  32351,  32412,  32469,  32521,  32567,  32609,  32646,  32678,  32705,  32728,  32745,  32757,  32765,
+  32767,  32765,  32757,  32745,  32728,  32705,  32678,  32646,  32609,  32567,  32521,  32469,  32412,  32351,  32285,  32213,
+  32137,  32057,  31971,  31880,  31785,  31685,  31580,  31470,  31356,  31237,  31113,  30985,  30852,  30714,  30571,  30424,
+  30273,  30117,  29956,  29791,  29621,  29447,  29268,  29085,  28898,  28706,  28510,  28310,  28105,  27896,  27683,  27466,
+  27245,  27019,  26790,  26556,  26319,  26077,  25832,  25582,  25329,  25072,  24811,  24547,  24279,  24007,  23731,  23452,
+  23170,  22884,  22594,  22301,  22005,  21705,  21403,  21096,  20787,  20475,  20159,  19841,  19519,  19195,  18868,  18537,
+  18204,  17869,  17530,  17189,  16846,  16499,  16151,  15800,  15446,  15090,  14732,  14372,  14010,  13645,  13279,  12910,
+  12539,  12167,  11793,  11417,  11039,  10659,  10278,   9896,   9512,   9126,   8739,   8351,   7962,   7571,   7179,   6786,
+   6393,   5998,   5602,   5205,   4808,   4410,   4011,   3612,   3212,   2811,   2411,   2010,   1608,   1206,    804,    402,
+      0,   -402,   -804,  -1206,  -1608,  -2010,  -2411,  -2811,  -3212,  -3612,  -4011,  -4410,  -4808,  -5205,  -5602,  -5998,
+  -6393,  -6786,  -7179,  -7571,  -7962,  -8351,  -8739,  -9126,  -9512,  -9896, -10278, -10659, -11039, -11417, -11793, -12167,
+ -12539, -12910, -13279, -13645, -14010, -14372, -14732, -15090, -15446, -15800, -16151, -16499, -16846, -17189, -17530, -17869,
+ -18204, -18537, -18868, -19195, -19519, -19841, -20159, -20475, -20787, -21096, -21403, -21705, -22005, -22301, -22594, -22884,
+ -23170, -23452, -23731, -24007, -24279, -24547, -24811, -25072, -25329, -25582, -25832, -26077, -26319, -26556, -26790, -27019,
+ -27245, -27466, -27683, -27896, -28105, -28310, -28510, -28706, -28898, -29085, -29268, -29447, -29621, -29791, -29956, -30117,
+ -30273, -30424, -30571, -30714, -30852, -30985, -31113, -31237, -31356, -31470, -31580, -31685, -31785, -31880, -31971, -32057,
+ -32137, -32213, -32285, -32351, -32412, -32469, -32521, -32567, -32609, -32646, -32678, -32705, -32728, -32745, -32757, -32765,
+ -32767, -32765, -32757, -32745, -32728, -32705, -32678, -32646, -32609, -32567, -32521, -32469, -32412, -32351, -32285, -32213,
+ -32137, -32057, -31971, -31880, -31785, -31685, -31580, -31470, -31356, -31237, -31113, -30985, -30852, -30714, -30571, -30424,
+ -30273, -30117, -29956, -29791, -29621, -29447, -29268, -29085, -28898, -28706, -28510, -28310, -28105, -27896, -27683, -27466,
+ -27245, -27019, -26790, -26556, -26319, -26077, -25832, -25582, -25329, -25072, -24811, -24547, -24279, -24007, -23731, -23452,
+ -23170, -22884, -22594, -22301, -22005, -21705, -21403, -21096, -20787, -20475, -20159, -19841, -19519, -19195, -18868, -18537,
+ -18204, -17869, -17530, -17189, -16846, -16499, -16151, -15800, -15446, -15090, -14732, -14372, -14010, -13645, -13279, -12910,
+ -12539, -12167, -11793, -11417, -11039, -10659, -10278,  -9896,  -9512,  -9126,  -8739,  -8351,  -7962,  -7571,  -7179,  -6786,
+  -6393,  -5998,  -5602,  -5205,  -4808,  -4410,  -4011,  -3612,  -3212,  -2811,  -2411,  -2010,  -1608,  -1206,   -804,   -402,
+      0
+};
+
+static inline float stepOscillatorFixed(uint32_t& phase, float freqHz) {
+  uint32_t idx = phase >> 23; // Top 9 bits -> 0..511
+  int32_t frac = static_cast<int32_t>((phase >> 15) & 0xff);
+  int32_t a = kSineTable[idx];
+  int32_t b = kSineTable[idx + 1];
+  int32_t val = a + (((b - a) * frac) >> 8);
+  phase += static_cast<uint32_t>(freqHz * (4294967296.0f / static_cast<float>(AUDIO_SAMPLE_RATE)) + 0.5f);
+  return static_cast<float>(val) * (1.0f / 32767.0f);
 }
 
 void AudioManager::begin() {
@@ -29,6 +69,12 @@ void AudioManager::begin() {
     memset(m_rxSlots[s].buf, 0, sizeof(m_rxSlots[s].buf));
     m_rxSlots[s].writeIdx.store(0, std::memory_order_relaxed);
     m_rxSlots[s].readIdx.store(0, std::memory_order_relaxed);
+    m_rxSlots[s].discardUntilWriteIdx.store(0, std::memory_order_relaxed);
+    m_rxSlots[s].discardGen.store(0, std::memory_order_relaxed);
+    m_rxSlots[s].appliedDiscardGen.store(0, std::memory_order_relaxed);
+    m_rxSlots[s].localDiscardGen = 0;
+    m_rxSlots[s].wireSlotTag = 0;
+    m_rxSlots[s].lastPushMs = 0;
     m_rxSlots[s].rmsLevel = 4000.0f;
     m_rxSlots[s].normGain = 1.0f;
   }
@@ -69,6 +115,7 @@ void AudioManager::initI2S() {
   };
 
   i2s_pin_config_t pin_config = {
+    .mck_io_num = I2S_PIN_NO_CHANGE,
     .bck_io_num = PIN_I2S_BCLK,
     .ws_io_num = PIN_I2S_LRCK,
     .data_out_num = PIN_I2S_DOUT,
@@ -91,7 +138,7 @@ void AudioManager::initADC() {
   if (adc_digi_initialize(&initCfg) == ESP_OK) {
     adc_digi_pattern_config_t pattern = {};
     pattern.atten = ADC_ATTEN_DB_11;
-    pattern.channel = m_adcChannel & 0x7;
+    pattern.channel = m_adcChannel & 0xF;
     pattern.unit = 0;
     pattern.bit_width = SOC_ADC_DIGI_MAX_BITWIDTH;
 
@@ -135,7 +182,7 @@ void AudioManager::pumpAdcDma() {
 
     for (uint32_t offset = 0; offset + SOC_ADC_DIGI_RESULT_BYTES <= bytesRead; offset += SOC_ADC_DIGI_RESULT_BYTES) {
       const adc_digi_output_data_t* d = reinterpret_cast<const adc_digi_output_data_t*>(dmaBuf + offset);
-      if (d->type2.unit != 0 || d->type2.channel != (m_adcChannel & 0x7)) continue;
+      if (d->type2.unit != 0 || d->type2.channel != (m_adcChannel & 0xF)) continue;
 
       int32_t raw = static_cast<int32_t>(d->type2.data & 0x0FFF);
       if (!m_adcHasOddSample) {
@@ -207,34 +254,90 @@ size_t AudioManager::getAvailableSpeakerSamples() const {
   size_t maxAvail = 0;
   for (size_t s = 0; s < MAX_MIX_SLOTS; s++) {
     uint32_t w = m_rxSlots[s].writeIdx.load(std::memory_order_acquire);
-    uint32_t r = m_rxSlots[s].readIdx.load(std::memory_order_acquire);
-    size_t used = (size_t)(w - r);
-    if (used > maxAvail) maxAvail = used;
+    bool pendingDiscard = (m_rxSlots[s].discardGen.load(std::memory_order_acquire) !=
+                           m_rxSlots[s].appliedDiscardGen.load(std::memory_order_acquire));
+    uint32_t r = pendingDiscard
+      ? m_rxSlots[s].discardUntilWriteIdx.load(std::memory_order_acquire)
+      : m_rxSlots[s].readIdx.load(std::memory_order_acquire);
+    uint32_t used = w - r;
+    if (used > RX_RING_SIZE) used = 0;
+    if ((size_t)used > maxAvail) maxAvail = (size_t)used;
   }
   return maxAvail;
 }
 
 size_t AudioManager::getSpeakerFreeSamples() const {
   uint32_t w = m_rxSlots[0].writeIdx.load(std::memory_order_acquire);
-  uint32_t r = m_rxSlots[0].readIdx.load(std::memory_order_acquire);
-  size_t used = (size_t)(w - r);
-  return (used < RX_RING_SIZE) ? (RX_RING_SIZE - used) : 0;
+  bool pendingDiscard = (m_rxSlots[0].discardGen.load(std::memory_order_acquire) !=
+                         m_rxSlots[0].appliedDiscardGen.load(std::memory_order_acquire));
+  uint32_t r = pendingDiscard
+    ? m_rxSlots[0].discardUntilWriteIdx.load(std::memory_order_acquire)
+    : m_rxSlots[0].readIdx.load(std::memory_order_acquire);
+  uint32_t used = w - r;
+  if (used > RX_RING_SIZE) used = 0;
+  return (RX_RING_SIZE - used);
 }
 
 void AudioManager::clearSpeakerBuffer() {
+  // Strictly preserve SPSC consumer ownership: Core 0 only records a discard marker + generation;
+  // Core 1 advances its own m_rxSlots[s].readIdx cleanly before reading.
   for (size_t s = 0; s < MAX_MIX_SLOTS; s++) {
     uint32_t w = m_rxSlots[s].writeIdx.load(std::memory_order_acquire);
-    m_rxSlots[s].readIdx.store(w, std::memory_order_release);
+    m_rxSlots[s].discardUntilWriteIdx.store(w, std::memory_order_release);
+    m_rxSlots[s].discardGen.fetch_add(1, std::memory_order_release);
+    m_rxSlots[s].wireSlotTag = 0;
+    m_rxSlots[s].lastPushMs = 0;
   }
 }
 
 void AudioManager::pushInboundSlotAudio(uint8_t slot, const int16_t* samples, size_t count) {
   if (!samples || count == 0) return;
 
-  RxMixSlot& mixSlot = m_rxSlots[slot % MAX_MIX_SLOTS];
+  size_t targetIdx = 0;
+  if (slot != 0) {
+    size_t matchedIdx = MAX_MIX_SLOTS;
+    size_t idleIdx = MAX_MIX_SLOTS;
+    size_t oldestIdx = 1;
+    uint32_t oldestMs = UINT32_MAX;
+
+    for (size_t s = 1; s < MAX_MIX_SLOTS; s++) {
+      if (m_rxSlots[s].wireSlotTag == slot) {
+        matchedIdx = s;
+        break;
+      }
+      uint32_t sw = m_rxSlots[s].writeIdx.load(std::memory_order_acquire);
+      bool sPend = (m_rxSlots[s].discardGen.load(std::memory_order_acquire) !=
+                    m_rxSlots[s].appliedDiscardGen.load(std::memory_order_acquire));
+      uint32_t sr = sPend
+        ? m_rxSlots[s].discardUntilWriteIdx.load(std::memory_order_acquire)
+        : m_rxSlots[s].readIdx.load(std::memory_order_acquire);
+      uint32_t sUsed = sw - sr;
+      if (sUsed == 0 || sUsed > RX_RING_SIZE) {
+        if (idleIdx == MAX_MIX_SLOTS) idleIdx = s;
+      }
+      if (m_rxSlots[s].lastPushMs < oldestMs) {
+        oldestMs = m_rxSlots[s].lastPushMs;
+        oldestIdx = s;
+      }
+    }
+
+    targetIdx = (matchedIdx < MAX_MIX_SLOTS)
+      ? matchedIdx
+      : (idleIdx < MAX_MIX_SLOTS ? idleIdx : oldestIdx);
+  }
+
+  RxMixSlot& mixSlot = m_rxSlots[targetIdx];
+  mixSlot.wireSlotTag = slot;
+  mixSlot.lastPushMs = millis();
+
   uint32_t w = mixSlot.writeIdx.load(std::memory_order_relaxed);
-  uint32_t r = mixSlot.readIdx.load(std::memory_order_acquire);
-  uint32_t freeSpace = RX_RING_SIZE - (w - r);
+  bool pendingDiscard = (mixSlot.discardGen.load(std::memory_order_acquire) !=
+                         mixSlot.appliedDiscardGen.load(std::memory_order_acquire));
+  uint32_t r = pendingDiscard
+    ? mixSlot.discardUntilWriteIdx.load(std::memory_order_acquire)
+    : mixSlot.readIdx.load(std::memory_order_acquire);
+  uint32_t used = w - r;
+  uint32_t freeSpace = (used < RX_RING_SIZE) ? (RX_RING_SIZE - used) : 0;
   size_t toWrite = (count <= freeSpace) ? count : freeSpace;
 
   for (size_t i = 0; i < toWrite; i++) {
@@ -302,31 +405,25 @@ void AudioManager::playTone(const String& toneName) {
     return;
   }
 
-  portENTER_CRITICAL(&m_toneMux);
-  m_toneType = nextTone;
-  m_toneSamplePos = 0;
-  m_phase1 = 0.0f;
-  m_phase2 = 0.0f;
-  m_phase3 = 0.0f;
-  m_phase4 = 0.0f;
-  m_modPhase = 0.0f;
-  portEXIT_CRITICAL(&m_toneMux);
+  m_cmdToneWriteGen = (m_cmdToneWriteGen + 1U) & 0x00FFFFFFU;
+  if (m_cmdToneWriteGen == 0) m_cmdToneWriteGen = 1U;
+  uint32_t packed = (m_cmdToneWriteGen << 8) | static_cast<uint32_t>(static_cast<uint8_t>(nextTone));
+  m_cmdTonePacked.store(packed, std::memory_order_release);
+  m_toneActiveFlag.store(true, std::memory_order_release);
 
   Serial.printf("[Audio Tone] Playing local progress tone: '%s'\n", toneName.c_str());
 }
 
 void AudioManager::stopTone() {
-  portENTER_CRITICAL(&m_toneMux);
-  m_toneType = TONE_NONE;
-  m_toneSamplePos = 0;
-  portEXIT_CRITICAL(&m_toneMux);
+  m_cmdToneWriteGen = (m_cmdToneWriteGen + 1U) & 0x00FFFFFFU;
+  if (m_cmdToneWriteGen == 0) m_cmdToneWriteGen = 1U;
+  uint32_t packed = (m_cmdToneWriteGen << 8) | static_cast<uint32_t>(static_cast<uint8_t>(TONE_NONE));
+  m_cmdTonePacked.store(packed, std::memory_order_release);
+  m_toneActiveFlag.store(false, std::memory_order_release);
 }
 
 bool AudioManager::isTonePlaying() const {
-  portENTER_CRITICAL(&m_toneMux);
-  bool active = (m_toneType != TONE_NONE);
-  portEXIT_CRITICAL(&m_toneMux);
-  return active;
+  return m_toneActiveFlag.load(std::memory_order_acquire);
 }
 
 bool AudioManager::isActive() const {
@@ -484,10 +581,8 @@ int16_t AudioManager::sampleMicRawCentered() {
 }
 
 int16_t AudioManager::synthesizeNextToneSample() {
-  portENTER_CRITICAL(&m_toneMux);
-  LocalToneType type = m_toneType;
+  LocalToneType type = m_activeToneType;
   if (type == TONE_NONE) {
-    portEXIT_CRITICAL(&m_toneMux);
     return 0;
   }
 
@@ -498,13 +593,13 @@ int16_t AudioManager::synthesizeNextToneSample() {
   switch (type) {
     case TONE_DIAL: {
       // Standard North American Dial Tone: 350 Hz + 440 Hz continuous
-      out = 3500.0f * (stepOscillator(m_phase1, 350.0f) + stepOscillator(m_phase2, 440.0f));
+      out = 3500.0f * (stepOscillatorFixed(m_phase1, 350.0f) + stepOscillatorFixed(m_phase2, 440.0f));
       break;
     }
 
     case TONE_WHISPER_DIAL: {
       // Quiet Dial Tone: 350 Hz + 440 Hz attenuated
-      out = 900.0f * (stepOscillator(m_phase1, 350.0f) + stepOscillator(m_phase2, 440.0f));
+      out = 900.0f * (stepOscillatorFixed(m_phase1, 350.0f) + stepOscillatorFixed(m_phase2, 440.0f));
       break;
     }
 
@@ -512,15 +607,15 @@ int16_t AudioManager::synthesizeNextToneSample() {
       // 5 bursts of 100ms ON / 100ms OFF (1000ms), then continuous 350+440 Hz
       uint32_t ms = pos / SAMPLES_PER_MS;
       bool on = (ms >= 1000) || ((ms % 200) < 100);
-      float s = stepOscillator(m_phase1, 350.0f) + stepOscillator(m_phase2, 440.0f);
+      float s = stepOscillatorFixed(m_phase1, 350.0f) + stepOscillatorFixed(m_phase2, 440.0f);
       if (on) out = 3500.0f * s;
       break;
     }
 
     case TONE_DND_DIAL: {
       // 440 Hz + 480 Hz with 8 Hz warble modulation
-      float warble = 0.65f + 0.35f * stepOscillator(m_modPhase, 8.0f);
-      out = 3500.0f * warble * (stepOscillator(m_phase1, 440.0f) + stepOscillator(m_phase2, 480.0f));
+      float warble = 0.65f + 0.35f * stepOscillatorFixed(m_modPhase, 8.0f);
+      out = 3500.0f * warble * (stepOscillatorFixed(m_phase1, 440.0f) + stepOscillatorFixed(m_phase2, 480.0f));
       break;
     }
 
@@ -528,8 +623,8 @@ int16_t AudioManager::synthesizeNextToneSample() {
       // 5 bursts of 100ms ON / 100ms OFF, then DND warble dial tone (440+480Hz @ 8Hz warble)
       uint32_t ms = pos / SAMPLES_PER_MS;
       bool on = (ms >= 1000) || ((ms % 200) < 100);
-      float warble = 0.65f + 0.35f * stepOscillator(m_modPhase, 8.0f);
-      float s = stepOscillator(m_phase1, 440.0f) + stepOscillator(m_phase2, 480.0f);
+      float warble = 0.65f + 0.35f * stepOscillatorFixed(m_modPhase, 8.0f);
+      float s = stepOscillatorFixed(m_phase1, 440.0f) + stepOscillatorFixed(m_phase2, 480.0f);
       if (on) out = 3500.0f * warble * s;
       break;
     }
@@ -537,7 +632,7 @@ int16_t AudioManager::synthesizeNextToneSample() {
     case TONE_RINGBACK: {
       // Audible Ringback: 440 Hz + 480 Hz, 2000ms ON / 4000ms OFF
       uint32_t cycleMs = (pos / SAMPLES_PER_MS) % 6000;
-      float s = stepOscillator(m_phase1, 440.0f) + stepOscillator(m_phase2, 480.0f);
+      float s = stepOscillatorFixed(m_phase1, 440.0f) + stepOscillatorFixed(m_phase2, 480.0f);
       if (cycleMs < 2000) out = 3500.0f * s;
       break;
     }
@@ -545,7 +640,7 @@ int16_t AudioManager::synthesizeNextToneSample() {
     case TONE_BUSY: {
       // Line Busy: 480 Hz + 620 Hz, 500ms ON / 500ms OFF
       uint32_t cycleMs = (pos / SAMPLES_PER_MS) % 1000;
-      float s = stepOscillator(m_phase1, 480.0f) + stepOscillator(m_phase2, 620.0f);
+      float s = stepOscillatorFixed(m_phase1, 480.0f) + stepOscillatorFixed(m_phase2, 620.0f);
       if (cycleMs < 500) out = 3800.0f * s;
       break;
     }
@@ -553,7 +648,7 @@ int16_t AudioManager::synthesizeNextToneSample() {
     case TONE_REORDER: {
       // Fast Busy / Reorder: 480 Hz + 620 Hz, 250ms ON / 250ms OFF
       uint32_t cycleMs = (pos / SAMPLES_PER_MS) % 500;
-      float s = stepOscillator(m_phase1, 480.0f) + stepOscillator(m_phase2, 620.0f);
+      float s = stepOscillatorFixed(m_phase1, 480.0f) + stepOscillatorFixed(m_phase2, 620.0f);
       if (cycleMs < 250) out = 4000.0f * s;
       break;
     }
@@ -562,9 +657,12 @@ int16_t AudioManager::synthesizeNextToneSample() {
       // Call Waiting Pip: 440 Hz single-shot 300ms
       constexpr uint32_t totalSamples = 300 * SAMPLES_PER_MS;
       if (pos >= totalSamples) {
-        m_toneType = TONE_NONE;
+        m_activeToneType = TONE_NONE;
+        if (m_cmdTonePacked.load(std::memory_order_acquire) == m_localTonePacked) {
+          m_toneActiveFlag.store(false, std::memory_order_release);
+        }
       } else {
-        out = 4500.0f * stepOscillator(m_phase1, 440.0f);
+        out = 4500.0f * stepOscillatorFixed(m_phase1, 440.0f);
       }
       break;
     }
@@ -573,9 +671,12 @@ int16_t AudioManager::synthesizeNextToneSample() {
       // Voicemail / Confirmation Beep: 800 Hz single-shot 250ms
       constexpr uint32_t totalSamples = 250 * SAMPLES_PER_MS;
       if (pos >= totalSamples) {
-        m_toneType = TONE_NONE;
+        m_activeToneType = TONE_NONE;
+        if (m_cmdTonePacked.load(std::memory_order_acquire) == m_localTonePacked) {
+          m_toneActiveFlag.store(false, std::memory_order_release);
+        }
       } else {
-        out = 5500.0f * stepOscillator(m_phase1, 800.0f);
+        out = 5500.0f * stepOscillatorFixed(m_phase1, 800.0f);
       }
       break;
     }
@@ -584,7 +685,10 @@ int16_t AudioManager::synthesizeNextToneSample() {
       // Mute/Unmute Chirp: Linear sweep 1200 Hz -> 1800 Hz over 80ms
       constexpr uint32_t totalSamples = 80 * SAMPLES_PER_MS;
       if (pos >= totalSamples) {
-        m_toneType = TONE_NONE;
+        m_activeToneType = TONE_NONE;
+        if (m_cmdTonePacked.load(std::memory_order_acquire) == m_localTonePacked) {
+          m_toneActiveFlag.store(false, std::memory_order_release);
+        }
       } else {
         float frac = (float)pos / (float)totalSamples;
         float freq = 1200.0f + 600.0f * frac;
@@ -592,7 +696,7 @@ int16_t AudioManager::synthesizeNextToneSample() {
         float env = 1.0f;
         if (pos < 80) env = (float)pos / 80.0f;
         else if (totalSamples - pos < 80) env = (float)(totalSamples - pos) / 80.0f;
-        out = 4800.0f * env * stepOscillator(m_phase1, freq);
+        out = 4800.0f * env * stepOscillatorFixed(m_phase1, freq);
       }
       break;
     }
@@ -600,10 +704,10 @@ int16_t AudioManager::synthesizeNextToneSample() {
     case TONE_HOWLER: {
       // Bell System Receiver-Off-Hook Howler Siren: 1400 + 2060 + 2450 + 2600 Hz @ 5 Hz (100ms ON / 100ms OFF)
       uint32_t cycleMs = (pos / SAMPLES_PER_MS) % 200;
-      float s = stepOscillator(m_phase1, 1400.0f) +
-                stepOscillator(m_phase2, 2060.0f) +
-                stepOscillator(m_phase3, 2450.0f) +
-                stepOscillator(m_phase4, 2600.0f);
+      float s = stepOscillatorFixed(m_phase1, 1400.0f) +
+                stepOscillatorFixed(m_phase2, 2060.0f) +
+                stepOscillatorFixed(m_phase3, 2450.0f) +
+                stepOscillatorFixed(m_phase4, 2600.0f);
       if (cycleMs < 100) {
         out = 7200.0f * s; // High-alert quad-tone output
       }
@@ -614,13 +718,36 @@ int16_t AudioManager::synthesizeNextToneSample() {
       break;
   }
 
-  portEXIT_CRITICAL(&m_toneMux);
   return (int16_t)constrain(out, -32768.0f, 32767.0f);
 }
 
 void AudioManager::update() {
   // Always drain hardware ADC DMA first so its internal ring buffer stays fresh
   pumpAdcDma();
+
+  // Consumer-side flush for clearSpeakerBuffer() (never mutate readIdx from Core 0)
+  for (size_t s = 0; s < MAX_MIX_SLOTS; s++) {
+    uint32_t gen = m_rxSlots[s].discardGen.load(std::memory_order_acquire);
+    if (gen != m_rxSlots[s].localDiscardGen) {
+      uint32_t targetRead = m_rxSlots[s].discardUntilWriteIdx.load(std::memory_order_acquire);
+      m_rxSlots[s].readIdx.store(targetRead, std::memory_order_release);
+      m_rxSlots[s].localDiscardGen = gen;
+      m_rxSlots[s].appliedDiscardGen.store(gen, std::memory_order_release);
+    }
+  }
+
+  // Snapshot lock-free packed tone command once per block
+  uint32_t cmdPacked = m_cmdTonePacked.load(std::memory_order_acquire);
+  if (cmdPacked != m_localTonePacked) {
+    m_localTonePacked = cmdPacked;
+    m_activeToneType = static_cast<LocalToneType>(cmdPacked & 0xFFU);
+    m_toneSamplePos = 0;
+    m_phase1 = 0;
+    m_phase2 = 0;
+    m_phase3 = 0;
+    m_phase4 = 0;
+    m_modPhase = 0;
+  }
 
   int64_t nowUs = esp_timer_get_time();
   int64_t deltaUs = nowUs - m_lastUpdateUs;
@@ -631,7 +758,7 @@ void AudioManager::update() {
   bool offHook = RotaryDial.isOffHook();
   bool micActive = m_micStreamActive.load(std::memory_order_acquire);
   bool calActive = m_calActive.load(std::memory_order_acquire);
-  bool toneActive = isTonePlaying();
+  bool toneActive = (m_activeToneType != TONE_NONE);
   size_t rxAvail = getAvailableSpeakerSamples();
 
   if (!offHook && !micActive && !calActive && !toneActive && rxAvail == 0) {

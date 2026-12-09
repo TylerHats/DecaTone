@@ -32,7 +32,7 @@ public:
   static constexpr uint32_t RX_RING_SIZE = 4096; // Power of 2 (256ms @ 16kHz)
   static constexpr uint32_t TX_RING_SIZE = 2048; // Power of 2 (128ms @ 16kHz)
   static constexpr uint32_t ADC_PCM_RING_SIZE = 2048; // Power of 2 (128ms @ 16kHz)
-  static constexpr size_t MAX_MIX_SLOTS = 4;     // Max simultaneous conference audio slots [0x04]
+  static constexpr size_t MAX_MIX_SLOTS = 5;     // Slot 0 = unslotted/VM/single-peer; slots 1..4 = dynamic conference slots
 
   void begin();
   void update();
@@ -78,6 +78,12 @@ private:
     int16_t buf[RX_RING_SIZE];
     std::atomic<uint32_t> writeIdx{0};
     std::atomic<uint32_t> readIdx{0};
+    std::atomic<uint32_t> discardUntilWriteIdx{0};
+    std::atomic<uint32_t> discardGen{0};
+    std::atomic<uint32_t> appliedDiscardGen{0};
+    uint32_t localDiscardGen = 0; // Core 1 only
+    uint8_t wireSlotTag = 0;      // Core 0 only
+    uint32_t lastPushMs = 0;      // Core 0 only
     float rmsLevel = 4000.0f;
     float normGain = 1.0f;
   };
@@ -127,15 +133,18 @@ private:
   float m_lp_x1 = 0.0f, m_lp_y1 = 0.0f;
   std::atomic<bool> m_resetFilterState{false};
 
-  // Local Tone Synth State (guarded by m_toneMux)
-  mutable portMUX_TYPE m_toneMux = portMUX_INITIALIZER_UNLOCKED;
-  LocalToneType m_toneType = TONE_NONE;
+  // Lock-free Core 0 -> Core 1 Tone Command + Core 1 Local Wavetable Synth State
+  std::atomic<uint32_t> m_cmdTonePacked{0};
+  std::atomic<bool> m_toneActiveFlag{false};
+  uint32_t m_cmdToneWriteGen = 0; // Core 0 only
+  uint32_t m_localTonePacked = 0; // Core 1 only
+  LocalToneType m_activeToneType = TONE_NONE;
   uint32_t m_toneSamplePos = 0;
-  float m_phase1 = 0.0f;
-  float m_phase2 = 0.0f;
-  float m_phase3 = 0.0f;
-  float m_phase4 = 0.0f;
-  float m_modPhase = 0.0f;
+  uint32_t m_phase1 = 0;
+  uint32_t m_phase2 = 0;
+  uint32_t m_phase3 = 0;
+  uint32_t m_phase4 = 0;
+  uint32_t m_modPhase = 0;
 
   // Calibration RMS Window State
   portMUX_TYPE m_calMux = portMUX_INITIALIZER_UNLOCKED;

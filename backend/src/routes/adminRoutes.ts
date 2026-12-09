@@ -22,16 +22,28 @@ import { runMigrations } from '../db/migrations';
 import { createBackupArchiveInternal, extractBackupArchiveSafe, purgeExcessBackups } from '../services/backupScheduler';
 import {
   detectDockerEnvironment,
-  performGitAndBuildUpdate
+  performGitAndBuildUpdate,
+  releaseSelfUpdateLock,
+  tryAcquireSelfUpdateLock
 } from '../services/autoUpdateScheduler';
-import { phoneSwitchService } from '../services/phoneSwitchService';
+import { DEVICE_ID_REGEX, phoneSwitchService } from '../services/phoneSwitchService';
+import sqlite3 from 'sqlite3';
 import { EmailService } from '../services/emailService';
 import { homeAssistantMqttService } from '../services/homeAssistantMqttService';
 import { TtsAudioService, TtsEngineType } from '../services/ttsAudioService';
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { getPhoneConfig, isReservedNumberOrPrefix } from '../services/phoneAllocationService';
 import { tlsManagerService } from '../services/tlsManagerService';
-import { getCachedFirmwareSha256, invalidateFirmwareShaCache } from '../services/firmwareCache';
+import {
+  ensureOtaSigningKeypair,
+  getCachedFirmwareSha256,
+  getEffectiveFirmwareSignature,
+  invalidateFirmwareShaCache,
+  normalizeFirmwareVersion,
+  signFirmwareDigest,
+  verifyFirmwareSignature
+} from '../services/firmwareCache';
+import { DATA_DIR, TLS_DIR } from '../config/paths';
 
 const router = Router();
 router.use(authenticateToken, requireAdmin);
@@ -116,9 +128,64 @@ const firmwareStorage = multer.diskStorage({
     ensureDirectories();
     cb(null, FIRMWARE_DIR);
   },
-  filename: (_req, _file, cb) => cb(null, 'firmware_latest.bin')
+  filename: (_req, _file, cb) => cb(null, `firmware_upload_${Date.now()}_${crypto.randomUUID()}.tmp`)
 });
 const uploadFirmware = multer({ storage: firmwareStorage, limits: { fileSize: 16 * 1024 * 1024 } });
+
+async function validateSqliteBackupFile(dbFilePath: string): Promise<void> {
+  const hdr = Buffer.alloc(16);
+  const fh = await fs.promises.open(dbFilePath, 'r');
+  try {
+    const { bytesRead } = await fh.read(hdr, 0, 16, 0);
+    if (bytesRead < 16 || hdr.toString('ascii', 0, 16) !== 'SQLite format 3\0') {
+      throw new Error('Uploaded file is not a valid SQLite 3 database');
+    }
+  } finally {
+    await fh.close();
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const checkDb = new sqlite3.Database(dbFilePath, sqlite3.OPEN_READONLY, (openErr) => {
+      if (openErr) {
+        return reject(new Error('Failed to open restored SQLite database for integrity check'));
+      }
+      checkDb.get('PRAGMA quick_check;', (err, row: any) => {
+        checkDb.close(() => {
+          if (err) {
+            return reject(new Error('SQLite quick_check failed'));
+          }
+          const result = row && typeof row === 'object' ? Object.values(row)[0] : null;
+          if (result !== 'ok') {
+            return reject(new Error('SQLite database integrity verification failed'));
+          }
+          resolve();
+        });
+      });
+    });
+  });
+}
+
+function copyVerifiedBrandingFilesSync(srcDir: string, destDir: string): void {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const ext = path.extname(entry.name).toLowerCase();
+    if (!ALLOWED_BRANDING_EXTS.has(ext)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const hdr = Buffer.alloc(16);
+    const fd = fs.openSync(srcPath, 'r');
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, hdr, 0, 16, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (isValidBrandingImageBuffer(hdr.subarray(0, bytesRead))) {
+      fs.copyFileSync(srcPath, path.join(destDir, path.basename(entry.name)));
+    }
+  }
+}
 
 const restoreUpload = multer({
   dest: path.join(os.tmpdir(), 'decatone-restore'),
@@ -320,6 +387,9 @@ router.put('/users/:id/role', async (req: AuthenticatedRequest, res: Response) =
     }
 
     await execute('UPDATE users SET role = ? WHERE id = ?', [role, targetId]);
+    if (role !== 'admin') {
+      await phoneSwitchService.disconnectAllForUser(targetId, 'Role updated');
+    }
     return res.json({ message: 'User role updated' });
   } catch {
     return res.status(500).json({ error: 'Failed to update user role' });
@@ -341,7 +411,7 @@ router.put('/users/:id/status', async (req: AuthenticatedRequest, res: Response)
     );
 
     if (isDisabled) {
-      await phoneSwitchService.hangupAllForUser(targetId);
+      await phoneSwitchService.disconnectAllForUser(targetId, 'Account disabled');
     }
 
     return res.json({ message: isDisabled ? 'User account disabled' : 'User account enabled' });
@@ -374,6 +444,7 @@ router.put('/users/:id/reset-password', async (req: AuthenticatedRequest, res: R
       [hash, keyBundle.encryptionPublicKey, keyBundle.encryptedPrivateKey, keyBundle.keySalt, targetId]
     );
     await execute('UPDATE phones SET wrapped_vm_key = NULL WHERE user_id = ?', [targetId]);
+    await phoneSwitchService.disconnectAllForUser(targetId, 'Administrator password reset');
 
     return res.json({ message: 'User password reset successfully (sessions revoked, fresh E2EE keypair provisioned, wrapped phone keys cleared)' });
   } catch {
@@ -413,6 +484,7 @@ router.put('/users/:id/phone-number', async (req: AuthenticatedRequest, res: Res
       cleanArea || null,
       targetId
     ]);
+    phoneSwitchService.updateClientPhoneNumber(targetId, cleanExt);
     return res.json({ message: 'User phone number updated' });
   } catch {
     return res.status(500).json({ error: 'Failed to update phone number' });
@@ -426,7 +498,7 @@ router.delete('/users/:id', async (req: AuthenticatedRequest, res: Response) => 
       return res.status(400).json({ error: 'Cannot delete your own account' });
     }
 
-    await phoneSwitchService.hangupAllForUser(targetId);
+    await phoneSwitchService.disconnectAllForUser(targetId, 'Account deleted');
 
     const vms = await query<any>('SELECT audio_url FROM voicemails WHERE user_id = ?', [targetId]);
     for (const vm of vms) {
@@ -502,8 +574,9 @@ router.get('/fleet', async (_req: AuthenticatedRequest, res: Response) => {
 
 router.post('/fleet/:deviceId/test-ring', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { deviceId } = req.params;
-    const sent = phoneSwitchService.sendTestRing(deviceId);
+    const cleanId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanId)) return res.status(400).json({ error: 'Invalid device ID format' });
+    const sent = phoneSwitchService.sendTestRing(cleanId);
     if (!sent) return res.status(400).json({ error: 'Device is offline' });
     return res.json({ message: 'Test ring sent to device!' });
   } catch {
@@ -513,8 +586,9 @@ router.post('/fleet/:deviceId/test-ring', async (req: AuthenticatedRequest, res:
 
 router.post('/fleet/:deviceId/reboot', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { deviceId } = req.params;
-    const sent = phoneSwitchService.sendRemoteReboot(deviceId);
+    const cleanId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanId)) return res.status(400).json({ error: 'Invalid device ID format' });
+    const sent = phoneSwitchService.sendRemoteReboot(cleanId);
     if (!sent) return res.status(400).json({ error: 'Device is offline' });
     return res.json({ message: 'Reboot command sent to device!' });
   } catch {
@@ -524,50 +598,69 @@ router.post('/fleet/:deviceId/reboot', async (req: AuthenticatedRequest, res: Re
 
 router.post('/fleet/:deviceId/unpair', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { deviceId } = req.params;
+    const cleanId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanId)) return res.status(400).json({ error: 'Invalid device ID format' });
     await execute(
       `UPDATE phones
        SET user_id = NULL, device_token_hash = NULL, wrapped_vm_key = NULL,
            call_forwarding_enabled = 0, forward_to_number = NULL
        WHERE device_id = ?`,
-      [deviceId]
+      [cleanId]
     );
-    const cl = phoneSwitchService.getPhoneClient(deviceId);
-    if (cl) {
-      cl.userId = undefined;
-      cl.phoneNumber = undefined;
-    }
+    await phoneSwitchService.disconnectDevice(cleanId, 'Unpaired by administrator', 1000);
     return res.json({ message: 'Phone unpaired from user' });
   } catch {
     return res.status(500).json({ error: 'Failed to unpair phone' });
   }
 });
 
+router.delete('/fleet/:deviceId', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const cleanId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!cleanId || !DEVICE_ID_REGEX.test(cleanId)) return res.status(400).json({ error: 'Valid Device ID is required' });
+
+    await phoneSwitchService.disconnectDevice(cleanId, 'Device deleted by administrator', 1000);
+
+    await execute('DELETE FROM pending_device_enrollments WHERE device_id = ?', [cleanId]);
+    const delRes = await execute('DELETE FROM phones WHERE device_id = ?', [cleanId]);
+    if (delRes.changes === 0) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
+    return res.json({ message: `Device ${cleanId} removed from fleet registry.` });
+  } catch {
+    return res.status(500).json({ error: 'Failed to delete device from fleet' });
+  }
+});
+
 router.post('/fleet/:deviceId/ota', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { deviceId } = req.params;
-    const client = phoneSwitchService.getPhoneClient(deviceId);
+    const cleanId = String(req.params.deviceId || '').trim().toUpperCase();
+    if (!DEVICE_ID_REGEX.test(cleanId)) return res.status(400).json({ error: 'Invalid device ID format' });
+    const client = phoneSwitchService.getPhoneClient(cleanId);
     if (!client || client.ws.readyState !== 1) {
       return res.status(400).json({ error: 'Device is offline' });
     }
 
     const versionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
     const binUrlRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_binary_url"');
-    const firmwareVersion = versionRow?.value || '1.3.0';
+    const sigRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
+    const firmwareVersion = normalizeFirmwareVersion(versionRow?.value || '1.4.0') || '1.4.0';
     const binaryUrl = binUrlRow?.value || '/api/firmware/download/latest';
     const sha256 = await getCachedFirmwareSha256();
     if (!sha256) {
       return res.status(404).json({ error: 'No verified firmware binary available on the server.' });
     }
+    const signature = getEffectiveFirmwareSignature(firmwareVersion, sha256, sigRow?.value);
 
-    phoneSwitchService.sendToDevice(deviceId, {
+    phoneSwitchService.sendToDevice(cleanId, {
       type: 'ota_available',
       version: firmwareVersion,
       binaryUrl,
       downloadUrl: binaryUrl,
-      sha256
+      sha256,
+      signature
     });
-    return res.json({ message: `OTA update (v${firmwareVersion}) dispatched to ${deviceId}`, version: firmwareVersion, sha256 });
+    return res.json({ message: `OTA update (v${firmwareVersion}) dispatched to ${cleanId}`, version: firmwareVersion, sha256, signature });
   } catch {
     return res.status(500).json({ error: 'Failed to dispatch OTA update to device' });
   }
@@ -575,30 +668,66 @@ router.post('/fleet/:deviceId/ota', async (req: AuthenticatedRequest, res: Respo
 
 // 4. Firmware OTA Management
 router.post('/firmware/upload', uploadFirmware.single('firmware'), async (req: AuthenticatedRequest, res: Response) => {
+  const stagedPath = req.file?.path;
   try {
-    if (!req.file) {
+    if (!req.file || !stagedPath) {
       return res.status(400).json({ error: 'No firmware .bin file provided' });
     }
 
+    const { version, signature: providedSignature } = req.body || {};
+    const fwVersion = normalizeFirmwareVersion(version || '1.4.0') || '1.4.0';
+    const sha256 = await getCachedFirmwareSha256(stagedPath);
+    if (!sha256) {
+      try { fs.unlinkSync(stagedPath); } catch {}
+      return res.status(500).json({ error: 'Failed to compute SHA-256 of uploaded firmware' });
+    }
+
+    let signature: string;
+    const cleanSig = typeof providedSignature === 'string' ? providedSignature.trim() : '';
+    if (cleanSig) {
+      let sigOk = false;
+      try {
+        const sigBuf = Buffer.from(cleanSig, 'base64');
+        sigOk = sigBuf.length === 64 && verifyFirmwareSignature(fwVersion, sha256, cleanSig);
+      } catch {
+        sigOk = false;
+      }
+      if (!sigOk) {
+        try { fs.unlinkSync(stagedPath); } catch {}
+        return res.status(400).json({ error: 'Invalid or mismatched ECDSA P-256 firmware signature' });
+      }
+      signature = cleanSig;
+    } else {
+      signature = signFirmwareDigest(fwVersion, sha256);
+    }
+
+    const finalBinPath = path.join(FIRMWARE_DIR, 'firmware_latest.bin');
+    fs.renameSync(stagedPath, finalBinPath);
     invalidateFirmwareShaCache();
-    const { version } = req.body;
-    const fwVersion = version?.trim() || '1.3.0';
-    const sha256 = await getCachedFirmwareSha256(req.file.path);
+
+    const otaKey = ensureOtaSigningKeypair();
 
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_version', fwVersion]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_binary_url', '/api/firmware/download/latest']);
+    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_signature', signature]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['custom_firmware_override', '1']);
 
-    phoneSwitchService.notifyOtaUpdateAvailable(fwVersion, '/api/firmware/download/latest', sha256);
+    phoneSwitchService.notifyOtaUpdateAvailable(fwVersion, '/api/firmware/download/latest', sha256, signature);
 
     return res.json({
-      message: `Custom Firmware v${fwVersion} uploaded and activated! Broadcast signal dispatched to connected phones.`,
+      message: `Custom Firmware v${fwVersion} uploaded, signed, and activated! Broadcast signal dispatched to connected phones.`,
       version: fwVersion,
       sha256,
+      signature,
+      otaSigningPublicKey: otaKey.publicKeyBase64,
       isCustomOverride: true
     });
   } catch (err: any) {
-    return res.status(500).json({ error: `Firmware upload failed: ${err.message}` });
+    if (stagedPath && fs.existsSync(stagedPath)) {
+      try { fs.unlinkSync(stagedPath); } catch {}
+    }
+    console.error('[Admin Firmware Upload Error]:', err);
+    return res.status(500).json({ error: 'Firmware upload failed' });
   }
 });
 
@@ -610,8 +739,8 @@ router.post('/firmware/reset-override', async (_req: AuthenticatedRequest, res: 
     } catch {}
     invalidateFirmwareShaCache();
 
-    await execute('DELETE FROM system_settings WHERE key = "custom_firmware_override"');
-    const defaultVersion = '1.3.0';
+    await execute('DELETE FROM system_settings WHERE key IN ("custom_firmware_override", "firmware_latest_signature")');
+    const defaultVersion = '1.4.0';
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_version', defaultVersion]);
 
     return res.json({
@@ -620,7 +749,8 @@ router.post('/firmware/reset-override', async (_req: AuthenticatedRequest, res: 
       isCustomOverride: false
     });
   } catch (err: any) {
-    return res.status(500).json({ error: `Failed to reset firmware override: ${err.message}` });
+    console.error('[Firmware Reset Error]:', err);
+    return res.status(500).json({ error: 'Failed to reset firmware override' });
   }
 });
 
@@ -656,7 +786,8 @@ router.post('/backups/create', async (_req: AuthenticatedRequest, res: Response)
       backup
     });
   } catch (err: any) {
-    return res.status(500).json({ error: `Backup creation failed: ${err.message}` });
+    console.error('[Backup Create Error]:', err);
+    return res.status(500).json({ error: 'Backup creation failed' });
   }
 });
 
@@ -671,7 +802,18 @@ router.get('/backups/download/:filename', async (req: AuthenticatedRequest, res:
 
     res.setHeader('Content-Type', filename.endsWith('.tar.gz') ? 'application/gzip' : 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    fs.createReadStream(filePath).pipe(res);
+    const dlStream = fs.createReadStream(filePath);
+    dlStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream backup file' });
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!dlStream.destroyed) dlStream.destroy();
+    });
+    dlStream.pipe(res);
   } catch {
     return res.status(500).json({ error: 'Failed to download backup' });
   }
@@ -690,7 +832,8 @@ router.delete('/backups/:filename', async (req: AuthenticatedRequest, res: Respo
     fs.unlinkSync(filePath);
     return res.json({ message: `Deleted backup '${filename}'` });
   } catch (err: any) {
-    return res.status(500).json({ error: `Failed to delete backup: ${err.message}` });
+    console.error('[Backup Delete Error]:', err);
+    return res.status(500).json({ error: 'Failed to delete backup' });
   }
 });
 
@@ -714,18 +857,34 @@ router.post('/backups/restore', (req: AuthenticatedRequest, res: Response) => {
         return res.status(400).json({ error: 'No valid backup file provided' });
       }
 
-      // Safely close live SQLite WAL connection before swapping DB file
+      // Safely close live SQLite WAL connection, verify candidate integrity, keep rollback .bak, and reset runtime sockets
+      const rollbackBakPath = `${DB_PATH}.restore.bak`;
       const replaceSqliteDatabaseSafe = async (srcDbFile: string) => {
-        await phoneSwitchService.hangupAllActiveCalls();
+        await validateSqliteBackupFile(srcDbFile);
+        await phoneSwitchService.resetAllRuntimeState();
         await closeDatabase();
         const walPath = `${DB_PATH}-wal`;
         const shmPath = `${DB_PATH}-shm`;
-        try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
-        try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
-        fs.copyFileSync(srcDbFile, DB_PATH);
-        try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
-        try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
-        await reopenDatabase();
+        if (fs.existsSync(DB_PATH)) {
+          fs.copyFileSync(DB_PATH, rollbackBakPath);
+        }
+        try {
+          try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
+          try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
+          fs.copyFileSync(srcDbFile, DB_PATH);
+          try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
+          try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
+          await reopenDatabase();
+          await runMigrations();
+          try { if (fs.existsSync(rollbackBakPath)) fs.unlinkSync(rollbackBakPath); } catch {}
+        } catch (swapErr) {
+          try { await closeDatabase(); } catch {}
+          if (fs.existsSync(rollbackBakPath)) {
+            fs.copyFileSync(rollbackBakPath, DB_PATH);
+          }
+          try { await reopenDatabase(); } catch {}
+          throw swapErr;
+        }
       };
 
       const origName = req.file?.originalname || filenameParam || '';
@@ -742,13 +901,26 @@ router.post('/backups/restore', (req: AuthenticatedRequest, res: Response) => {
           const restoredBrandingDir = path.join(unpackDir, 'branding');
           if (fs.existsSync(restoredBrandingDir)) {
             ensureDirectories();
-            fs.cpSync(restoredBrandingDir, BRANDING_DIR, { recursive: true, dereference: false });
+            copyVerifiedBrandingFilesSync(restoredBrandingDir, BRANDING_DIR);
           }
 
           const restoredUploadsDir = path.join(unpackDir, 'uploads');
           if (fs.existsSync(restoredUploadsDir)) {
             ensureDirectories();
-            fs.cpSync(restoredUploadsDir, UPLOADS_DIR, { recursive: true, dereference: false });
+            await fs.promises.cp(restoredUploadsDir, UPLOADS_DIR, { recursive: true, dereference: false });
+          }
+
+          const restoredTlsDir = path.join(unpackDir, 'tls');
+          if (fs.existsSync(restoredTlsDir)) {
+            ensureDirectories();
+            await fs.promises.cp(restoredTlsDir, TLS_DIR, { recursive: true, dereference: false });
+          }
+
+          const restoredOtaKey = path.join(unpackDir, 'firmware', 'ota-signing-key.pem');
+          if (fs.existsSync(restoredOtaKey)) {
+            ensureDirectories();
+            await fs.promises.copyFile(restoredOtaKey, path.join(DATA_DIR, 'ota-signing-key.pem'));
+            fs.chmodSync(path.join(DATA_DIR, 'ota-signing-key.pem'), 0o600);
           }
         } finally {
           try {
@@ -765,18 +937,24 @@ router.post('/backups/restore', (req: AuthenticatedRequest, res: Response) => {
 
       await runMigrations();
       await tlsManagerService.applyTrustProxy(req.app as any);
+      await tlsManagerService.reloadCertificates();
       await homeAssistantMqttService.reloadFromSettings();
+      await phoneSwitchService.reloadTimezoneCache();
 
       return res.json({
         success: true,
-        message: 'System backup restored cleanly! Database, custom branding, and sealed voicemails have been restored.'
+        message: 'System backup restored cleanly! Database, custom branding, TLS keys, and sealed voicemails have been restored.'
       });
     } catch (err: any) {
       if (req.file && fs.existsSync(req.file.path)) {
         try { fs.unlinkSync(req.file.path); } catch {}
       }
       try { await reopenDatabase(); } catch {}
-      return res.status(500).json({ error: `Restore failed: ${err.message}` });
+      console.error('[Backup Restore Error]:', err);
+      const isIntegrityErr = err?.message?.includes('SQLite');
+      return res.status(isIntegrityErr ? 400 : 500).json({
+        error: isIntegrityErr ? err.message : 'Restore failed'
+      });
     }
   });
 });
@@ -833,7 +1011,7 @@ router.get('/update/check', async (req: AuthenticatedRequest, res: Response) => 
     const channel = channelRow?.value || 'stable';
 
     const installedVersionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "installed_version"');
-    const installedVersion = installedVersionRow?.value || '1.3.0';
+    const installedVersion = installedVersionRow?.value || '1.4.0';
 
     let targetVersion = installedVersion;
     let latestReleaseInfo: any = null;
@@ -986,6 +1164,9 @@ router.post('/update/channel', async (req: AuthenticatedRequest, res: Response) 
 });
 
 router.post('/update/apply', async (req: AuthenticatedRequest, res: Response) => {
+  if (!tryAcquireSelfUpdateLock()) {
+    return res.status(409).json({ error: 'A server self-update is already in progress.' });
+  }
   try {
     if (isDockerEnvironment()) {
       return res.status(400).json({
@@ -1015,7 +1196,10 @@ router.post('/update/apply', async (req: AuthenticatedRequest, res: Response) =>
 
     return res.json({ message: 'Update applied! DecaTone is restarting now (please refresh your browser in 5 seconds).' });
   } catch (err: any) {
-    return res.status(500).json({ error: `Update aborted (no version state altered): ${err.message}` });
+    console.error('[Self-Updater Error]:', err);
+    return res.status(500).json({ error: 'Update aborted (no version state altered).' });
+  } finally {
+    releaseSelfUpdateLock();
   }
 });
 
@@ -1119,13 +1303,15 @@ router.post('/firmware/ota-broadcast', async (_req: AuthenticatedRequest, res: R
   try {
     const versionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
     const binUrlRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_binary_url"');
+    const sigRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
 
-    const firmwareVersion = versionRow?.value || '1.3.0';
+    const firmwareVersion = versionRow?.value || '1.4.0';
     const binaryUrl = binUrlRow?.value || '/api/firmware/download/latest';
     const sha256 = await getCachedFirmwareSha256();
     if (!sha256) {
       return res.status(404).json({ error: 'No verified firmware binary uploaded to broadcast.' });
     }
+    const signature = getEffectiveFirmwareSignature(firmwareVersion, sha256, sigRow?.value);
 
     const onlineDevices = await query<any>('SELECT device_id FROM phones WHERE is_online = 1');
     let dispatched = 0;
@@ -1136,7 +1322,8 @@ router.post('/firmware/ota-broadcast', async (_req: AuthenticatedRequest, res: R
         version: firmwareVersion,
         binaryUrl,
         downloadUrl: binaryUrl,
-        sha256
+        sha256,
+        signature
       });
       dispatched++;
     }
@@ -1145,10 +1332,12 @@ router.post('/firmware/ota-broadcast', async (_req: AuthenticatedRequest, res: R
       message: `OTA update signal dispatched to ${dispatched} online phone(s)!`,
       count: dispatched,
       firmwareVersion,
-      sha256
+      sha256,
+      signature
     });
   } catch (err: any) {
-    return res.status(500).json({ error: `Failed to broadcast OTA update: ${err.message}` });
+    console.error('[OTA Broadcast Error]:', err);
+    return res.status(500).json({ error: 'Failed to broadcast OTA update' });
   }
 });
 
@@ -1170,7 +1359,8 @@ router.post('/smtp/test', async (req: AuthenticatedRequest, res: Response) => {
 
     return res.json({ success: true, message: result.message });
   } catch (err: any) {
-    return res.status(500).json({ error: `SMTP test error: ${err.message}` });
+    console.error('[SMTP Test Error]:', err);
+    return res.status(500).json({ error: 'SMTP test error' });
   }
 });
 
@@ -1180,7 +1370,8 @@ router.get('/tts', async (_req: AuthenticatedRequest, res: Response) => {
     const status = await TtsAudioService.getTtsStatus();
     return res.json(status);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to inspect TTS engine status' });
+    console.error('[Admin TTS Status Error]:', err);
+    return res.status(500).json({ error: 'Failed to inspect TTS engine status' });
   }
 });
 
@@ -1221,7 +1412,8 @@ router.post('/tts/download', async (req: AuthenticatedRequest, res: Response) =>
       ...status
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to download TTS model' });
+    console.error('[Admin TTS Download Error]:', err);
+    return res.status(500).json({ error: 'Failed to download TTS model' });
   }
 });
 
@@ -1230,7 +1422,8 @@ router.get('/tts/download-status', async (_req: AuthenticatedRequest, res: Respo
     const status = await TtsAudioService.getTtsStatus();
     return res.json(status);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to poll TTS download status' });
+    console.error('[Admin TTS Poll Error]:', err);
+    return res.status(500).json({ error: 'Failed to poll TTS download status' });
   }
 });
 
@@ -1255,7 +1448,8 @@ router.post('/tts/preview', async (req: AuthenticatedRequest, res: Response) => 
     res.setHeader('Cache-Control', 'no-store');
     return res.send(wavBuffer);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to synthesize voice preview' });
+    console.error('[Admin TTS Preview Error]:', err);
+    return res.status(500).json({ error: 'Failed to synthesize voice preview' });
   }
 });
 
@@ -1346,7 +1540,8 @@ router.put('/dial-plan', async (req: AuthenticatedRequest, res: Response) => {
       config: updated
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to save dial-plan settings' });
+    console.error('[Admin Dial-Plan Error]:', err);
+    return res.status(500).json({ error: 'Failed to save dial-plan settings' });
   }
 });
 
@@ -1359,7 +1554,8 @@ router.get(['/tls', '/ssl-status'], async (req: AuthenticatedRequest, res: Respo
       webCryptoSecureContextReady: status.isHttps || req.hostname === 'localhost' || req.hostname === '127.0.0.1'
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to query TLS status' });
+    console.error('[Admin TLS Status Error]:', err);
+    return res.status(500).json({ error: 'Failed to query TLS status' });
   }
 });
 
@@ -1400,7 +1596,7 @@ router.post('/tls/local-ca/regenerate', async (req: AuthenticatedRequest, res: R
   try {
     const map = await tlsManagerService.getSettingsMap();
     const customHosts = req.body?.localCaHosts ?? map['tls_local_ca_hosts'];
-    const regenerated = tlsManagerService.regenerateLocalCa(customHosts);
+    const regenerated = await tlsManagerService.regenerateLocalCa(customHosts);
     const status = await tlsManagerService.getStatus(req);
     return res.json({
       message: 'Local Root CA and SAN leaf certificate regenerated!',
@@ -1409,7 +1605,8 @@ router.post('/tls/local-ca/regenerate', async (req: AuthenticatedRequest, res: R
       status
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to regenerate Local CA' });
+    console.error('[Admin Local CA Regenerate Error]:', err);
+    return res.status(500).json({ error: 'Failed to regenerate Local CA' });
   }
 });
 
@@ -1473,7 +1670,8 @@ router.post('/system/wipe', async (req: AuthenticatedRequest, res: Response) => 
       message: 'DecaTone wiped cleanly! Sessions revoked and setup wizard reset.'
     });
   } catch (err: any) {
-    return res.status(500).json({ error: `System wipe failed: ${err.message}` });
+    console.error('[Admin System Wipe Error]:', err);
+    return res.status(500).json({ error: 'System wipe failed' });
   }
 });
 
@@ -1625,6 +1823,9 @@ router.post('/settings', async (req: AuthenticatedRequest, res: Response) => {
     if (trustProxyChanged) {
       await tlsManagerService.applyTrustProxy(req.app as any);
     }
+    if ('system_timezone' in settings) {
+      await phoneSwitchService.reloadTimezoneCache();
+    }
 
     let bumpedTermsVersion: string | undefined;
     if (legalChanged && !('terms_version' in settings)) {
@@ -1644,7 +1845,8 @@ router.post('/settings', async (req: AuthenticatedRequest, res: Response) => {
       message: 'System settings saved successfully!'
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to save system settings' });
+    console.error('[Admin Settings Save Error]:', err);
+    return res.status(500).json({ error: 'Failed to save system settings' });
   }
 });
 

@@ -6,15 +6,25 @@ import http from 'http';
 import express from 'express';
 import { execute, query, queryOne } from '../db/connection';
 import { runMigrations } from '../db/migrations';
-import { BACKUPS_DIR, BRANDING_DIR, ensureDirectories } from '../config/paths';
+import { BACKUPS_DIR, BRANDING_DIR, VOICEMAILS_DIR, ensureDirectories } from '../config/paths';
 import { isDockerEnvironment, isValidBrandingImageBuffer } from '../routes/adminRoutes';
 import { createBackupArchiveInternal, extractBackupArchiveSafe, isSafeTarEntry } from '../services/backupScheduler';
 import { parseTrustProxyValue, tlsManagerService } from '../services/tlsManagerService';
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
-import authRoutes from '../routes/authRoutes';
+import { getJwtSecret, getSafePublicBaseUrl, rotateJwtSecret } from '../config/secrets';
+import { generateAvailableNumber, resolveUserByDialedNumber } from '../services/phoneAllocationService';
+import {
+  getEffectiveFirmwareSignature,
+  normalizeFirmwareVersion,
+  signFirmwareDigest,
+  verifyFirmwareSignature
+} from '../services/firmwareCache';
+import { computePublicKeyFingerprint } from '../config/safetyWords';
+import authRoutes, { hashResetToken } from '../routes/authRoutes';
 import phoneRoutes from '../routes/phoneRoutes';
 import friendRoutes from '../routes/friendRoutes';
 import adminRoutes from '../routes/adminRoutes';
+import voicemailRoutes from '../routes/voicemailRoutes';
 
 function assert(condition: any, message: string): void {
   if (!condition) {
@@ -120,8 +130,8 @@ async function runTests() {
     assert(fs.existsSync(path.join(unpackDir, 'backup_metadata.json')), 'Extracted archive must contain backup_metadata.json');
     console.log(`✓ Hot SQLite WAL backup created & safely extracted (${backup.filename}, ${backup.sizeBytes} bytes)`);
   } finally {
-    try { fs.rmSync(unpackDir, { recursive: true, force: true }); } catch {}
-    try { if (fs.existsSync(archiveFullPath)) fs.unlinkSync(archiveFullPath); } catch {}
+    try { fs.rmSync(unpackDir, { recursive: true, force: true }); } catch { }
+    try { if (fs.existsSync(archiveFullPath)) fs.unlinkSync(archiveFullPath); } catch { }
   }
 
   // Test 5: Migration 15 Schema & Composite (area_code, phone_number)
@@ -183,6 +193,7 @@ async function runTests() {
   app.use('/api/phone', phoneRoutes);
   app.use('/api/friends', friendRoutes);
   app.use('/api/admin', adminRoutes);
+  app.use('/api/voicemail', voicemailRoutes);
   tlsManagerService.bindApp(app);
 
   const server = http.createServer(app);
@@ -210,7 +221,7 @@ async function runTests() {
     }
     assert(acmeRejected, 'ACME must reject missing domain');
 
-    const localCa1 = tlsManagerService.ensureLocalCaAndLeafCertificates('test.local,127.0.0.1');
+    const localCa1 = await tlsManagerService.ensureLocalCaAndLeafCertificates('test.local,127.0.0.1');
     assert(
       localCa1.caCertPem.includes('-----BEGIN CERTIFICATE-----') && localCa1.hosts.includes('test.local'),
       'Local CA + leaf SAN cert must initialize'
@@ -227,11 +238,11 @@ async function runTests() {
     const tlsInfoBody: any = await tlsInfoRes.json();
     assert(tlsInfoBody.hasLocalCa === true && !!tlsInfoBody.localCaFingerprintSha256, '/api/tls/info must expose CA fingerprint');
 
-    const localCa2 = tlsManagerService.regenerateLocalCa('regen.local');
+    const localCa2 = await tlsManagerService.regenerateLocalCa('regen.local');
     assert(
       localCa2.caCertPem.includes('-----BEGIN CERTIFICATE-----') &&
-        localCa2.hosts.includes('regen.local') &&
-        localCa2.fingerprintSha256 !== localCa1.fingerprintSha256,
+      localCa2.hosts.includes('regen.local') &&
+      localCa2.fingerprintSha256 !== localCa1.fingerprintSha256,
       'regenerateLocalCa must rotate CA fingerprint and update SAN hosts'
     );
     console.log('✓ Unified TLS Manager (proxy trust_proxy, local CA SANs, /api/tls/*, ACME guard) verified');
@@ -353,15 +364,17 @@ async function runTests() {
     assert(putRecRes.status === 200 && ((await putRecRes.json()) as any).hasRecoveryKey === true, 'PUT /api/auth/recovery-key must succeed');
 
     const resetToken = crypto.randomBytes(24).toString('hex');
+    const hashedResetToken = hashResetToken(resetToken);
+    assert(hashedResetToken.startsWith('sha256:') && hashedResetToken !== resetToken, 'hashResetToken must produce prefixed SHA-256 digest');
     const futureExpiry = new Date(Date.now() + 3600_000).toISOString();
-    await execute('INSERT INTO password_resets (user_id, token, expires_at) VALUES (?, ?, ?)', [bobId, resetToken, futureExpiry]);
+    await execute('INSERT INTO password_resets (user_id, token, expires_at) VALUES (?, ?, ?)', [bobId, hashedResetToken, futureExpiry]);
 
     const verifyResetRes = await fetch(`${baseUrl}/api/auth/verify-reset-token?token=${resetToken}`);
     const verifyResetJson: any = await verifyResetRes.json();
     assert(
       verifyResetRes.status === 200 &&
-        verifyResetJson.hasRecoveryKey === true &&
-        verifyResetJson.recoveryEncryptedPrivateKey === recEncSample,
+      verifyResetJson.hasRecoveryKey === true &&
+      verifyResetJson.recoveryEncryptedPrivateKey === recEncSample,
       'verify-reset-token must expose saved recovery vault bundle'
     );
 
@@ -378,6 +391,14 @@ async function runTests() {
     });
     const doResetJson: any = await doResetRes.json();
     assert(doResetRes.status === 200 && doResetJson.keypairRotated === false, 'Password reset preserving public key must set keypairRotated=false');
+
+    // Second attempt with the same reset token must be rejected atomically
+    const replayResetRes = await fetch(`${baseUrl}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: resetToken, newPassword: 'ReplayPassword!99' })
+    });
+    assert(replayResetRes.status === 400, 'Replayed password reset token must be rejected after single use');
 
     const bobPostReset = await queryOne<any>('SELECT encryption_public_key, recovery_encrypted_private_key FROM users WHERE id = ?', [bobId]);
     assert(bobPostReset.encryption_public_key === bobBundle.encryptionPublicKey, 'Reset password must preserve encryption_public_key');
@@ -409,6 +430,26 @@ async function runTests() {
     });
     const enrollJson1: any = await enrollRes1.json();
     assert(enrollRes1.status === 200 && enrollJson1.isPaired === false && !!enrollJson1.pairingCode, 'Unpaired device enroll must succeed');
+    assert(!!computePublicKeyFingerprint(legitDevPubB64)?.words, 'Device key fingerprint words must be computable');
+
+    // Unpaired device hijack protection: different pubkey MUST fail with 409 Conflict!
+    const unpairedHijackRes = await fetch(`${baseUrl}/api/phone/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: testDeviceId, devicePublicKey: attackerDevPubB64 })
+    });
+    assert(unpairedHijackRes.status === 409, 'Unpaired enroll attempt with differing public key MUST return 409 Conflict');
+    const pendingRowCheck = await queryOne<any>('SELECT device_public_key FROM pending_device_enrollments WHERE device_id = ?', [testDeviceId]);
+    assert(pendingRowCheck?.device_public_key === legitDevPubB64, 'Pending enrollment device_public_key must remain immutable');
+
+    // Repeat enroll without valid PoP signature must withhold pairingCode
+    const repeatNoPopRes = await fetch(`${baseUrl}/api/phone/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: testDeviceId, devicePublicKey: legitDevPubB64 })
+    });
+    const repeatNoPopJson: any = await repeatNoPopRes.json();
+    assert(repeatNoPopRes.status === 200 && !repeatNoPopJson.pairingCode, 'Repeat unpaired enroll without PoP must not leak pairingCode');
 
     const unauthClaimRes = await fetch(`${baseUrl}/api/phone/claim`, {
       method: 'POST',
@@ -514,6 +555,123 @@ async function runTests() {
     assert(!fs.existsSync(path.join(BACKUPS_DIR, createdBkpFile)), 'Deleted backup archive must be removed from disk');
 
     console.log('✓ Auth security, Recovery Key preservation, Phone immutability, Declined friends, Dual TTS & WAL Restore/Delete verified');
+
+    // Test 9: Host Header Poisoning Guard, 15-Digit Dial Plan, Composite Area Code Resolution & Binary Voicemail Stream + OTA Signatures
+    console.log('\n--- 9. Testing Host Poisoning Guard, 15-Digit Numbers, Composite Area Resolution, Binary VM Stream & Signed OTA ---');
+    const poisonedUrl = await getSafePublicBaseUrl({
+      protocol: 'http',
+      secure: false,
+      get: (hdr: string) => (hdr.toLowerCase() === 'host' ? 'evil.attacker.example' : ''),
+      headers: { 'x-forwarded-proto': 'https', host: 'evil.attacker.example' }
+    } as any);
+    assert(!poisonedUrl.includes('evil.attacker.example'), `getSafePublicBaseUrl must reject poisoned Host header (got ${poisonedUrl})`);
+
+    const num15 = await generateAvailableNumber({
+      numberLength: 15,
+      minNumberLength: 15,
+      maxNumberLength: 15,
+      allowUserChoice: false,
+      assignmentMode: 'fixed_random',
+      areaCodeEnabled: false,
+      allowedAreaCodes: [],
+      defaultAreaCode: ''
+    });
+    assert(/^[1-9]\d{14}$/.test(num15.phoneNumber), `15-digit generateAvailableNumber must return valid 15-digit string (got ${num15.phoneNumber})`);
+
+    // Composite area code dial resolution & ambiguity detection
+    await execute(
+      "INSERT INTO users (username, password_hash, role, phone_number, area_code) VALUES ('dial_ac_1', 'x', 'user', '4567', '212')"
+    );
+    await execute(
+      "INSERT INTO users (username, password_hash, role, phone_number, area_code) VALUES ('dial_ac_2', 'x', 'user', '4567', '415')"
+    );
+    try {
+      const sameArea = await resolveUserByDialedNumber('4567', '212');
+      assert(sameArea.user?.username === 'dial_ac_1' && !sameArea.ambiguous, 'Same-area 4-digit dial must resolve deterministically');
+      const fullDial = await resolveUserByDialedNumber('4154567', '212');
+      assert(fullDial.user?.username === 'dial_ac_2' && !fullDial.ambiguous, 'Composite area+number dial must resolve exact target');
+      const ambigDial = await resolveUserByDialedNumber('4567', '305');
+      assert(!ambigDial.user && ambigDial.ambiguous, 'Cross-area unprefixed dial matching multiple area codes must report ambiguous');
+    } finally {
+      await execute("DELETE FROM users WHERE username IN ('dial_ac_1', 'dial_ac_2')");
+    }
+
+    // Binary /api/voicemail/:id/encrypted streaming with DTVM2 + X-Voicemail-* headers
+    const binVmWav = VoicemailCryptoService.createWavBuffer(Buffer.alloc(3200, 0x11));
+    const sealedBinVm = VoicemailCryptoService.sealAudioChunkedForRecipient(binVmWav, bobBundle.encryptionPublicKey);
+    const binVmName = `vm_bin_test_${Date.now()}.enc`;
+    const binVmPath = path.join(VOICEMAILS_DIR, binVmName);
+    await fs.promises.writeFile(binVmPath, sealedBinVm.ciphertext);
+    const binVmIns = await execute(
+      `INSERT INTO voicemails (user_id, caller_user_id, caller_number, audio_url, duration_sec, is_read, is_encrypted, encryption_iv, encryption_tag, ephemeral_public_key)
+       VALUES (?, ?, '7701', ?, 1, 0, 1, ?, ?, ?)`,
+      [bobId, adminId, binVmName, sealedBinVm.iv, sealedBinVm.tag, sealedBinVm.ephemeralPublicKey]
+    );
+    try {
+      const binRes = await fetch(`${baseUrl}/api/voicemail/${binVmIns.lastID}/encrypted`, {
+        headers: { Cookie: bobFreshCookie, Accept: 'application/octet-stream' }
+      });
+      assert(binRes.status === 200, 'Binary GET /api/voicemail/:id/encrypted must return 200');
+      assert((binRes.headers.get('content-type') || '').includes('application/octet-stream'), 'Binary endpoint must serve application/octet-stream');
+      assert(binRes.headers.get('x-voicemail-ephemeral-key') === sealedBinVm.ephemeralPublicKey, 'Must expose X-Voicemail-Ephemeral-Key header');
+      const streamedBuf = Buffer.from(await binRes.arrayBuffer());
+      assert(streamedBuf.equals(sealedBinVm.ciphertext), 'Binary voicemail stream must match ciphertext byte-for-byte');
+    } finally {
+      await execute('DELETE FROM voicemails WHERE id = ?', [binVmIns.lastID]);
+      try { if (fs.existsSync(binVmPath)) fs.unlinkSync(binVmPath); } catch { }
+    }
+
+    // ECDSA P-256 OTA Firmware Signature generation & verification
+    const dummySha = crypto.createHash('sha256').update('decatone-ota-binary-payload').digest('hex');
+    const otaSig = signFirmwareDigest('1.4.0', dummySha);
+    assert(verifyFirmwareSignature('1.4.0', dummySha, otaSig) === true, 'Valid ECDSA P-256 OTA signature must verify');
+    assert(verifyFirmwareSignature('1.4.0', 'f'.repeat(64), otaSig) === false, 'Tampered firmware digest must fail signature verification');
+    assert(normalizeFirmwareVersion('v1.3.0') === '1.3.0' && normalizeFirmwareVersion('V2.0.1-rc1') === '2.0.1-rc1', 'normalizeFirmwareVersion must strip v/V prefix');
+    const effValid = getEffectiveFirmwareSignature('v1.4.0', dummySha, otaSig);
+    assert(effValid === otaSig, 'getEffectiveFirmwareSignature must preserve valid stored signature');
+    const effRepaired = getEffectiveFirmwareSignature('v1.4.0', dummySha, Buffer.alloc(64, 0xaa).toString('base64'));
+    assert(verifyFirmwareSignature('1.4.0', dummySha, effRepaired), 'getEffectiveFirmwareSignature must replace invalid stored signature');
+
+    // rotateJwtSecret() overrides env JWT_SECRET on active process
+    const prevJwtEnv = process.env.JWT_SECRET;
+    try {
+      process.env.JWT_SECRET = 'temp-env-jwt-override-value-for-rotation-test-32bytes';
+      const rotated = rotateJwtSecret();
+      assert(getJwtSecret() === rotated && rotated.length >= 64, 'rotateJwtSecret must update active runtime secret even with JWT_SECRET env set');
+    } finally {
+      if (prevJwtEnv === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwtEnv;
+    }
+
+    // Positive TLS CA & Leaf X.509 serial numbers + leaf validity <= 366 days
+    const caX509 = new crypto.X509Certificate(localCa1.caCertPem);
+    const leafX509 = new crypto.X509Certificate(localCa1.leafCertPem);
+    const isPositiveSerial = (hex: string): boolean => {
+      const clean = hex.replace(/^0+/, '');
+      if (clean.length === 0) return false;
+      if (clean.length % 2 === 1) return true;
+      return (parseInt(clean.slice(0, 2), 16) & 0x80) === 0;
+    };
+    assert(isPositiveSerial(caX509.serialNumber) && isPositiveSerial(leafX509.serialNumber), 'CA and leaf X.509 serial numbers must be positive');
+    const leafLifeMs = new Date(leafX509.validTo).getTime() - new Date(leafX509.validFrom).getTime();
+    assert(leafLifeMs > 0 && leafLifeMs <= 366 * 86400 * 1000, 'Leaf TLS cert lifetime must not exceed 366 days');
+
+    // WAV Greeting Validator
+    const goodWavPath = path.join(os.tmpdir(), `dt-good-${Date.now()}.wav`);
+    const badWavPath = path.join(os.tmpdir(), `dt-bad-${Date.now()}.wav`);
+    try {
+      await fs.promises.writeFile(goodWavPath, VoicemailCryptoService.createWavBuffer(Buffer.alloc(3200, 0x10)));
+      await fs.promises.writeFile(badWavPath, Buffer.from('NOT-A-VALID-RIFF-WAVE-FILE'));
+      const goodRes = await VoicemailCryptoService.validateWavGreetingFile(goodWavPath);
+      const badRes = await VoicemailCryptoService.validateWavGreetingFile(badWavPath);
+      assert(goodRes.valid === true, 'validateWavGreetingFile must accept valid 16kHz mono PCM WAV');
+      assert(badRes.valid === false, 'validateWavGreetingFile must reject invalid non-WAV files');
+    } finally {
+      try { if (fs.existsSync(goodWavPath)) fs.unlinkSync(goodWavPath); } catch {}
+      try { if (fs.existsSync(badWavPath)) fs.unlinkSync(badWavPath); } catch {}
+    }
+
+    console.log('✓ Host poisoning guard, 15-digit plan, composite area-code lookup, binary VM stream, signed OTA, JWT rotation, TLS serials & WAV validation verified');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await execute("DELETE FROM system_settings WHERE key = 'test_restore_marker'");

@@ -19,6 +19,21 @@ const ALLOWED_WAV_MIMETYPES = new Set([
   'audio/vnd.wave'
 ]);
 
+function pipeFileSafely(filePath: string, res: Response): void {
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).end('Error streaming audio');
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
+}
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     ensureDirectories();
@@ -112,14 +127,31 @@ router.get('/greeting/audio', async (req: AuthenticatedRequest, res: Response) =
     res.setHeader('Content-Type', 'audio/wav');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-cache');
-    fs.createReadStream(filePath).pipe(res);
+    return pipeFileSafely(filePath, res);
   } catch (err) {
     return res.status(500).send('Error streaming greeting audio');
   }
 });
 
-// Zero-Access Encrypted Voicemail Payload (Client decrypts locally with WebCrypto P-256 private key)
-router.get('/:id/encrypted', async (req: AuthenticatedRequest, res: Response) => {
+async function detectVoicemailFormat(filePath: string): Promise<{ isChunked: boolean; chunkSize: number }> {
+  const hdr = Buffer.alloc(16);
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    const { bytesRead } = await fh.read(hdr, 0, 16, 0);
+    if (bytesRead >= 16) {
+      const parsed = VoicemailCryptoService.parseChunkedHeader(hdr);
+      if (parsed) {
+        return { isChunked: true, chunkSize: parsed.chunkSize };
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+  return { isChunked: false, chunkSize: 0 };
+}
+
+// Zero-Access Encrypted Voicemail Payload (streams raw binary octet-stream or legacy JSON)
+router.get(['/:id/encrypted', '/:id/ciphertext'], async (req: AuthenticatedRequest, res: Response) => {
   try {
     const id = parseInt(req.params.id, 10);
     if (isNaN(id)) {
@@ -149,26 +181,32 @@ router.get('/:id/encrypted', async (req: AuthenticatedRequest, res: Response) =>
     const filename = path.basename(vm.audio_url);
     const filePath = path.join(VOICEMAILS_DIR, filename);
 
-    if (!fs.existsSync(filePath)) {
+    let fileStat: fs.Stats;
+    try {
+      fileStat = await fs.promises.stat(filePath);
+    } catch {
       return res.status(404).json({ error: 'Voicemail ciphertext missing from storage' });
     }
 
-    const rawBuf = await fs.promises.readFile(filePath);
-
     if (!vm.is_encrypted || !vm.ephemeral_public_key) {
+      const rawBuf = await fs.promises.readFile(filePath);
       // Legacy pre-ECIES row fallback: decrypt server-derivable legacy row if needed so old messages aren't orphaned
-      if (vm.is_encrypted && vm.encryption_iv && vm.encryption_tag) {
-        const userRow = await queryOne<{ key_salt: string }>('SELECT key_salt FROM users WHERE id = ?', [req.user!.id]);
-        if (userRow?.key_salt) {
-          const legacyKey = VoicemailCryptoService.deriveUserKey(req.user!.id, userRow.key_salt);
-          const wav = VoicemailCryptoService.decryptAudio(rawBuf, legacyKey, vm.encryption_iv, vm.encryption_tag);
-          legacyKey.fill(0);
-          return res.json({
-            id: vm.id,
-            isEncrypted: false,
-            wavBase64: wav.toString('base64')
-          });
+      if (vm.is_encrypted) {
+        if (!vm.encryption_iv || !vm.encryption_tag) {
+          return res.status(500).json({ error: 'Legacy encrypted voicemail metadata incomplete' });
         }
+        const userRow = await queryOne<{ key_salt: string }>('SELECT key_salt FROM users WHERE id = ?', [req.user!.id]);
+        if (!userRow?.key_salt) {
+          return res.status(500).json({ error: 'Missing legacy key salt for encrypted voicemail' });
+        }
+        const legacyKey = VoicemailCryptoService.deriveUserKey(req.user!.id, userRow.key_salt);
+        const wav = VoicemailCryptoService.decryptAudio(rawBuf, legacyKey, vm.encryption_iv, vm.encryption_tag);
+        legacyKey.fill(0);
+        return res.json({
+          id: vm.id,
+          isEncrypted: false,
+          wavBase64: wav.toString('base64')
+        });
       }
       return res.json({
         id: vm.id,
@@ -177,9 +215,40 @@ router.get('/:id/encrypted', async (req: AuthenticatedRequest, res: Response) =>
       });
     }
 
+    const fmt = await detectVoicemailFormat(filePath);
+    const formatLabel = fmt.isChunked || vm.encryption_tag === 'chunked-v2' ? 'chunked-v2' : 'single-v1';
+
+    const acceptHeader = String(req.headers['accept'] || '').toLowerCase();
+    const wantsBinary =
+      req.path.endsWith('/ciphertext') ||
+      req.query.format === 'binary' ||
+      acceptHeader.includes('application/octet-stream');
+
+    if (wantsBinary) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Length', fileStat.size);
+      res.setHeader('X-Voicemail-Encrypted', '1');
+      res.setHeader('X-Voicemail-Format', formatLabel);
+      res.setHeader('X-Voicemail-Ephemeral-Key', String(vm.ephemeral_public_key));
+      res.setHeader('X-Voicemail-IV', String(vm.encryption_iv || ''));
+      res.setHeader('X-Voicemail-Tag', String(vm.encryption_tag || ''));
+      if (fmt.chunkSize > 0) {
+        res.setHeader('X-Voicemail-Chunk-Size', String(fmt.chunkSize));
+      }
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Voicemail-Encrypted, X-Voicemail-Format, X-Voicemail-Ephemeral-Key, X-Voicemail-IV, X-Voicemail-Tag, X-Voicemail-Chunk-Size'
+      );
+      res.setHeader('Cache-Control', 'private, no-cache, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return pipeFileSafely(filePath, res);
+    }
+
+    const rawBuf = await fs.promises.readFile(filePath);
     return res.json({
       id: vm.id,
       isEncrypted: true,
+      format: formatLabel,
       ephemeralPublicKey: vm.ephemeral_public_key,
       iv: vm.encryption_iv,
       tag: vm.encryption_tag,
@@ -306,20 +375,13 @@ router.post('/greeting/upload', (req: AuthenticatedRequest, res: Response) => {
         return res.status(400).json({ error: 'No WAV audio file provided' });
       }
 
-      const headerBuf = Buffer.alloc(12);
-      const fd = fs.openSync(req.file.path, 'r');
-      try {
-        fs.readSync(fd, headerBuf, 0, 12, 0);
-      } finally {
-        fs.closeSync(fd);
-      }
-
-      if (!VoicemailCryptoService.isValidWavHeader(headerBuf)) {
+      const wavCheck = await VoicemailCryptoService.validateWavGreetingFile(req.file.path);
+      if (!wavCheck.valid) {
         try {
           if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
         } catch {}
         return res.status(400).json({
-          error: 'Uploaded file is not a valid RIFF WAVE (.wav) audio file'
+          error: wavCheck.reason || 'Uploaded file is not a valid RIFF WAVE (.wav) audio file'
         });
       }
 

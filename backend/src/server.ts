@@ -16,12 +16,18 @@ import {
 import { runMigrations } from './db/migrations';
 import { query, queryOne, execute } from './db/connection';
 import { authenticateWebSocketRequest } from './middleware/authMiddleware';
-import { phoneSwitchService, verifyDeviceToken } from './services/phoneSwitchService';
+import { createRateLimiter } from './middleware/rateLimit';
+import { hashDeviceToken, phoneSwitchService, verifyDeviceToken } from './services/phoneSwitchService';
 import { initBackupScheduler } from './services/backupScheduler';
 import { initAutoUpdateScheduler } from './services/autoUpdateScheduler';
 import { homeAssistantMqttService } from './services/homeAssistantMqttService';
 import { tlsManagerService } from './services/tlsManagerService';
-import { getCachedFirmwareSha256, invalidateFirmwareShaCache } from './services/firmwareCache';
+import {
+  ensureOtaSigningKeypair,
+  getCachedFirmwareSha256,
+  getEffectiveFirmwareSignature,
+  invalidateFirmwareShaCache
+} from './services/firmwareCache';
 
 export { getCachedFirmwareSha256, invalidateFirmwareShaCache };
 
@@ -41,6 +47,15 @@ tlsManagerService.bindApp(app);
 
 // Default trust_proxy to false until DB settings load (prevents X-Forwarded-For spoofing on direct Docker/host)
 app.set('trust proxy', tlsManagerService.applyTrustProxy ? false : false);
+phoneSwitchService.setTrustProxyGetter(() => Boolean(app.get('trust proxy')));
+
+// Baseline Security Headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 
 // ACME HTTP-01 challenge handler before auth/CORS
 app.use(tlsManagerService.acmeChallengeMiddleware());
@@ -70,9 +85,11 @@ app.use(
       return callback(null, { origin: true, credentials: true });
     }
     try {
-      const originHost = new URL(reqOrigin).host.toLowerCase();
+      const originUrl = new URL(reqOrigin);
+      const reqProto = req.secure || req.protocol === 'https' ? 'https:' : 'http:';
+      const originHost = originUrl.host.toLowerCase();
       const reqHost = String(req.headers.host || '').toLowerCase();
-      if (reqHost && originHost === reqHost) {
+      if (reqHost && originHost === reqHost && originUrl.protocol === reqProto) {
         return callback(null, { origin: true, credentials: true });
       }
     } catch {}
@@ -115,9 +132,10 @@ app.use('/branding', async (req, res, next) => {
   const sendWithMime = (filePath: string) => {
     const ext = path.extname(filePath).toLowerCase();
     const mime = BRANDING_MIME_TYPES[ext];
-    if (mime) {
-      res.setHeader('Content-Type', mime);
+    if (!mime) {
+      return res.status(404).send('Not found');
     }
+    res.setHeader('Content-Type', mime);
     return res.sendFile(filePath);
   };
 
@@ -251,15 +269,22 @@ app.get('/api/health', (req, res) => {
 app.get('/api/firmware/info', async (_req, res) => {
   try {
     const versionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
+    const sigRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
     const overrideRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "custom_firmware_override"');
     const binPath = path.join(FIRMWARE_DIR, 'firmware_latest.bin');
     const sha256 = await getCachedFirmwareSha256(binPath);
     const exists = sha256 !== null;
+    const version = versionRow?.value || '1.4.0';
+    const otaKey = ensureOtaSigningKeypair();
+    const signature = exists ? getEffectiveFirmwareSignature(version, sha256!, sigRow?.value) : null;
 
     return res.json({
-      version: versionRow?.value || '1.3.0',
+      version,
       hasBinary: exists,
       sha256,
+      signature,
+      otaSigningPublicKey: otaKey.publicKeyBase64,
+      otaSigningKeyFingerprint: otaKey.fingerprintSha256,
       isCustomOverride: overrideRow?.value === '1',
       downloadUrl: exists ? '/api/firmware/download/latest' : null
     });
@@ -268,7 +293,13 @@ app.get('/api/firmware/info', async (_req, res) => {
   }
 });
 
-app.get('/api/firmware/download/latest', async (req, res) => {
+const firmwareDownloadLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'Too many firmware download requests. Please try again later.'
+});
+
+app.get('/api/firmware/download/latest', firmwareDownloadLimiter, async (req, res) => {
   try {
     const binPath = path.join(FIRMWARE_DIR, 'firmware_latest.bin');
     const sha256 = await getCachedFirmwareSha256(binPath);
@@ -280,21 +311,20 @@ app.get('/api/firmware/download/latest', async (req, res) => {
     const authUser = await authenticateWebSocketRequest(req);
     let authorized = !!authUser;
 
-    // 2. Check hardware X-Device-Token or Authorization: Bearer <deviceToken>
+    // 2. Check hardware X-Device-Token or Authorization: Bearer <deviceToken> via O(1) indexed hash lookup
     const headerDevToken = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
     const authHeader = typeof req.headers['authorization'] === 'string' ? req.headers['authorization'] : '';
     const bearerCandidate = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const providedDeviceToken = headerDevToken || (!authorized ? bearerCandidate : '');
 
     if (!authorized && providedDeviceToken) {
-      const tokenRows = await query<{ device_token_hash: string }>(
-        'SELECT device_token_hash FROM phones WHERE device_token_hash IS NOT NULL'
+      const candidateHash = hashDeviceToken(providedDeviceToken);
+      const matchedPhone = await queryOne<{ device_token_hash: string }>(
+        'SELECT device_token_hash FROM phones WHERE device_token_hash = ? LIMIT 1',
+        [candidateHash]
       );
-      for (const row of tokenRows) {
-        if (verifyDeviceToken(providedDeviceToken, row.device_token_hash)) {
-          authorized = true;
-          break;
-        }
+      if (matchedPhone && verifyDeviceToken(providedDeviceToken, matchedPhone.device_token_hash)) {
+        authorized = true;
       }
       if (!authorized) {
         return res.status(401).json({ error: 'Invalid device token or session' });
@@ -319,10 +349,28 @@ app.get('/api/firmware/download/latest', async (req, res) => {
       return res.status(401).json({ error: 'Authentication or valid X-Device-Token required to download firmware' });
     }
 
+    const versionRow = await queryOne<{ value: string }>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
+    const sigRow = await queryOne<{ value: string }>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
+    const fwVersion = versionRow?.value || '1.4.0';
+    const signature = getEffectiveFirmwareSignature(fwVersion, sha256, sigRow?.value);
+
     res.setHeader('X-Firmware-SHA256', sha256);
+    res.setHeader('X-Firmware-Version', fwVersion);
+    res.setHeader('X-Firmware-Signature', signature);
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', 'attachment; filename="firmware.bin"');
-    fs.createReadStream(binPath).pipe(res);
+    const fwStream = fs.createReadStream(binPath);
+    fwStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).send('Failed to serve firmware binary');
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!fwStream.destroyed) fwStream.destroy();
+    });
+    fwStream.pipe(res);
   } catch {
     return res.status(500).send('Failed to serve firmware binary');
   }

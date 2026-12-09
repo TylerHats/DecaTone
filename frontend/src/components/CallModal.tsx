@@ -8,6 +8,10 @@ export const CallModal: React.FC = () => {
     incomingCall,
     e2eeSafetyCode,
     e2eeSecurityMode,
+    activeTofuAlert,
+    softphoneError,
+    acceptTofuKeyChange,
+    dismissSoftphoneError,
     isWebPhoneModalOpen,
     hangup,
     answerCall,
@@ -167,9 +171,21 @@ export const CallModal: React.FC = () => {
                 <ShieldCheck size={14} color="#34d399" /> Verified E2EE (ECDH P-256 + Signed Identity)
               </span>
               {e2eeSafetyCode && (
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--accent-amber)', fontWeight: 700 }}>
-                  Safety Code: {e2eeSafetyCode}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--accent-amber)', fontWeight: 700 }}>
+                    Safety Code: {e2eeSafetyCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      import('../services/WebAudioSoftphone').then(({ softphone }) => softphone.requestSpokenSafetyWords());
+                    }}
+                    className="btn btn-sm btn-secondary"
+                    style={{ fontSize: '0.68rem', padding: '2px 8px' }}
+                  >
+                    Speak Code (5)
+                  </button>
+                </div>
               )}
             </>
           ) : isUnverifiedE2ee ? (
@@ -178,9 +194,21 @@ export const CallModal: React.FC = () => {
                 <ShieldAlert size={14} color="#f59e0b" /> E2EE Encrypted (Unverified / Legacy Device)
               </span>
               {e2eeSafetyCode && (
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--accent-amber)', fontWeight: 700 }}>
-                  Verify Safety Code: {e2eeSafetyCode}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--accent-amber)', fontWeight: 700 }}>
+                    Verify Safety Code: {e2eeSafetyCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      import('../services/WebAudioSoftphone').then(({ softphone }) => softphone.requestSpokenSafetyWords());
+                    }}
+                    className="btn btn-sm btn-secondary"
+                    style={{ fontSize: '0.68rem', padding: '2px 8px' }}
+                  >
+                    Speak Code (5)
+                  </button>
+                </div>
               )}
             </>
           ) : (
@@ -189,6 +217,72 @@ export const CallModal: React.FC = () => {
             </span>
           )}
         </div>
+
+        {/* TOFU Identity Key Change Alert (Hardware / Companion Callers) */}
+        {activeTofuAlert && (
+          <div
+            style={{
+              background: 'rgba(244, 63, 94, 0.14)',
+              border: '1px solid rgba(244, 63, 94, 0.45)',
+              borderRadius: 'var(--radius-sm)',
+              padding: '0.85rem 1rem',
+              marginBottom: '1.25rem',
+              textAlign: 'left',
+              fontSize: '0.8rem'
+            }}
+          >
+            <div style={{ fontWeight: 700, color: '#fda4af', marginBottom: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+              <ShieldAlert size={15} /> Peer Identity Key Changed ({activeTofuAlert.peerDeviceId})
+            </div>
+            {activeTofuAlert.oldFingerprint && (
+              <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.73rem' }}>
+                Previous Pin: {activeTofuAlert.oldFingerprint.words}
+              </div>
+            )}
+            {activeTofuAlert.newFingerprint && (
+              <div style={{ color: '#fde68a', fontFamily: 'var(--font-mono)', fontSize: '0.73rem', marginBottom: '0.6rem' }}>
+                New Key: {activeTofuAlert.newFingerprint.words}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-amber btn-sm"
+                onClick={() => void acceptTofuKeyChange(activeTofuAlert.peerDeviceId)}
+              >
+                Trust New Key & Resume
+              </button>
+            </div>
+          </div>
+        )}
+
+        {softphoneError && (
+          <div
+            style={{
+              background: 'rgba(239, 68, 68, 0.15)',
+              border: '1px solid rgba(239, 68, 68, 0.4)',
+              borderRadius: 'var(--radius-sm)',
+              padding: '0.65rem 0.9rem',
+              marginBottom: '1rem',
+              fontSize: '0.8rem',
+              color: '#fca5a5',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '0.5rem'
+            }}
+          >
+            <span>{softphoneError}</span>
+            <button
+              type="button"
+              onClick={dismissSoftphoneError}
+              className="btn btn-secondary btn-sm"
+              style={{ padding: '2px 8px', fontSize: '0.7rem' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Action Controls */}
         <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', flexWrap: 'wrap' }}>

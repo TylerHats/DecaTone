@@ -166,35 +166,43 @@ export class HomeAssistantMqttService {
       phoneSwitchService.sendTestRing(deviceId, phone?.ring_style || 'traditional', phone?.ring_cadence_custom || '2000,4000');
     } else if (entity === 'ring_enabled') {
       const isEnabled = value.toUpperCase() === 'ON' || value === '1' || value.toLowerCase() === 'true';
-      await execute('UPDATE phones SET ring_enabled = ? WHERE device_id = ?', [isEnabled ? 1 : 0, deviceId]);
-      this.publishState(`decatone/${deviceId}/ring_enabled/state`, isEnabled ? 'ON' : 'OFF');
+      const res = await execute('UPDATE phones SET ring_enabled = ? WHERE device_id = ?', [isEnabled ? 1 : 0, deviceId]);
+      if (res.changes > 0) this.publishState(`decatone/${deviceId}/ring_enabled/state`, isEnabled ? 'ON' : 'OFF');
     } else if (entity === 'audio_profile') {
       const normalized = value.trim() === 'early_bell' ? 'early_1930s' : value.trim();
       const allowedProfiles = ['vintage_pots', 'early_1930s', 'modern_hd'];
       if (!allowedProfiles.includes(normalized)) return;
-      await execute('UPDATE phones SET audio_profile = ? WHERE device_id = ?', [normalized, deviceId]);
-      phoneSwitchService.pushDeviceSettings(deviceId, { audioProfile: normalized });
-      this.publishState(`decatone/${deviceId}/audio_profile/state`, normalized);
+      const res = await execute('UPDATE phones SET audio_profile = ? WHERE device_id = ?', [normalized, deviceId]);
+      if (res.changes > 0) {
+        phoneSwitchService.pushDeviceSettings(deviceId, { audioProfile: normalized });
+        this.publishState(`decatone/${deviceId}/audio_profile/state`, normalized);
+      }
     } else if (entity === 'volume') {
       const vol = Math.max(0, Math.min(100, parseInt(value, 10)));
       if (!isNaN(vol)) {
-        await execute('UPDATE phones SET earpiece_volume = ? WHERE device_id = ?', [vol, deviceId]);
-        phoneSwitchService.pushDeviceSettings(deviceId, { earpieceVolume: vol });
-        this.publishState(`decatone/${deviceId}/volume/state`, String(vol));
+        const res = await execute('UPDATE phones SET earpiece_volume = ? WHERE device_id = ?', [vol, deviceId]);
+        if (res.changes > 0) {
+          phoneSwitchService.pushDeviceSettings(deviceId, { earpieceVolume: vol });
+          this.publishState(`decatone/${deviceId}/volume/state`, String(vol));
+        }
       }
     } else if (entity === 'mic_gain') {
       const gain = Math.max(0, Math.min(100, parseInt(value, 10)));
       if (!isNaN(gain)) {
-        await execute('UPDATE phones SET mic_sensitivity = ? WHERE device_id = ?', [gain, deviceId]);
-        phoneSwitchService.pushDeviceSettings(deviceId, { micSensitivity: gain });
-        this.publishState(`decatone/${deviceId}/mic_gain/state`, String(gain));
+        const res = await execute('UPDATE phones SET mic_sensitivity = ? WHERE device_id = ?', [gain, deviceId]);
+        if (res.changes > 0) {
+          phoneSwitchService.pushDeviceSettings(deviceId, { micSensitivity: gain });
+          this.publishState(`decatone/${deviceId}/mic_gain/state`, String(gain));
+        }
       }
     } else if (entity === 'sidetone') {
       const side = Math.max(0, Math.min(30, parseInt(value, 10)));
       if (!isNaN(side)) {
-        await execute('UPDATE phones SET sidetone_level = ? WHERE device_id = ?', [side, deviceId]);
-        phoneSwitchService.pushDeviceSettings(deviceId, { sidetoneLevel: side });
-        this.publishState(`decatone/${deviceId}/sidetone/state`, String(side));
+        const res = await execute('UPDATE phones SET sidetone_level = ? WHERE device_id = ?', [side, deviceId]);
+        if (res.changes > 0) {
+          phoneSwitchService.pushDeviceSettings(deviceId, { sidetoneLevel: side });
+          this.publishState(`decatone/${deviceId}/sidetone/state`, String(side));
+        }
       }
     } else if (entity === 'announce') {
       const phone = await queryOne<any>('SELECT intercom_enabled FROM phones WHERE device_id = ?', [deviceId]);
@@ -240,7 +248,7 @@ export class HomeAssistantMqttService {
       name: phoneName,
       model: phone.hardware_profile || 'Vintage Model 500',
       manufacturer: 'DecaTone Open Source VoIP',
-      sw_version: phone.firmware_version || '1.3.0'
+      sw_version: phone.firmware_version || '1.4.0'
     };
 
     this.publishJson(`homeassistant/button/decatone_${cleanId}_ring/config`, {

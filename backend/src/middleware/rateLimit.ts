@@ -6,6 +6,8 @@ export interface RateLimiterOptions {
   message?: string;
 }
 
+const MAX_RATE_LIMIT_IPS = 20_000;
+
 export function createRateLimiter(options: RateLimiterOptions) {
   const { windowMs, max, message = 'Too many requests, please try again later.' } = options;
   const hits = new Map<string, number[]>();
@@ -42,6 +44,12 @@ export function createRateLimiter(options: RateLimiterOptions) {
     }
 
     recent.push(now);
+    if (!hits.has(ip) && hits.size >= MAX_RATE_LIMIT_IPS) {
+      const oldestKey = hits.keys().next().value;
+      if (oldestKey !== undefined) {
+        hits.delete(oldestKey);
+      }
+    }
     hits.set(ip, recent);
     next();
   };

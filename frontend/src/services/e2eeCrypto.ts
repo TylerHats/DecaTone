@@ -26,8 +26,8 @@ const VAULT_RECORD_ID = 'active';
 const PBKDF2_ITERATIONS = 150000;
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
-// PGP/ZRTP-style unambiguous 256-word phonetic list for 2-word call Safety Codes
-const SAFETY_WORDS: readonly string[] = [
+// PGP/ZRTP-style unambiguous 256-word phonetic list for 2-word call Safety Codes & device fingerprints
+export const SAFETY_WORDS: readonly string[] = [
   'Acorn', 'Admiral', 'Amber', 'Anchor', 'Apollo', 'Apricot', 'Arch', 'Arrow',
   'Aspen', 'Atlas', 'Aurora', 'Autumn', 'Badger', 'Bamboo', 'Banner', 'Basil',
   'Beacon', 'Beryl', 'Birch', 'Bison', 'Blaze', 'Bloom', 'Bolt', 'Bramble',
@@ -58,7 +58,8 @@ const SAFETY_WORDS: readonly string[] = [
   'Phoenix', 'Piazza', 'Picnic', 'Pigeon', 'Pine', 'Pinnacle', 'Pioneer', 'Piper',
   'Planet', 'Platinum', 'Plum', 'Plume', 'Polar', 'Poplar', 'Porcelain', 'Prairie',
   'Prism', 'Puffin', 'Pulse', 'Puma', 'Pyramid', 'Quail', 'Quartz', 'Quiver',
-  'Rabbit', 'Radar', 'Radium', 'Rainbow', 'Ranger', 'Raven', 'Redwood', 'Reef'
+  'Rabbit', 'Radar', 'Radium', 'Rainbow', 'Ranger', 'Raven', 'Redwood', 'Reef',
+  'Ridge', 'River', 'Robin', 'Rocket', 'Saffron', 'Sage', 'Sailor', 'Saturn'
 ];
 
 // Volatile in-memory raw key bundle (never persisted to sessionStorage or localStorage)
@@ -306,10 +307,19 @@ async function sha256Digest(bytes: Uint8Array): Promise<Uint8Array> {
   return sha256(bytes);
 }
 
-async function aesGcmEncrypt32(rawKey32: Uint8Array | CryptoKey, iv12: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
+async function aesGcmEncrypt32(
+  rawKey32: Uint8Array | CryptoKey,
+  iv12: Uint8Array,
+  plain: Uint8Array,
+  aad?: Uint8Array
+): Promise<Uint8Array> {
   if (hasSubtleCrypto() && rawKey32 instanceof CryptoKey) {
+    const algo: AesGcmParams = { name: 'AES-GCM', iv: toArrayBuffer(iv12), tagLength: 128 };
+    if (aad && aad.length > 0) {
+      algo.additionalData = toArrayBuffer(aad);
+    }
     const enc = await window.crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv12), tagLength: 128 },
+      algo,
       rawKey32,
       toArrayBuffer(plain)
     );
@@ -318,17 +328,22 @@ async function aesGcmEncrypt32(rawKey32: Uint8Array | CryptoKey, iv12: Uint8Arra
   if (!(rawKey32 instanceof Uint8Array)) {
     throw new Error('Invalid AES key');
   }
-  return gcm(rawKey32, iv12).encrypt(plain);
+  return gcm(rawKey32, iv12, aad && aad.length > 0 ? aad : undefined).encrypt(plain);
 }
 
 async function aesGcmDecrypt32(
   rawKey32: Uint8Array | CryptoKey,
   iv12: Uint8Array,
-  cipherAndTag: Uint8Array
+  cipherAndTag: Uint8Array,
+  aad?: Uint8Array
 ): Promise<Uint8Array> {
   if (hasSubtleCrypto() && rawKey32 instanceof CryptoKey) {
+    const algo: AesGcmParams = { name: 'AES-GCM', iv: toArrayBuffer(iv12), tagLength: 128 };
+    if (aad && aad.length > 0) {
+      algo.additionalData = toArrayBuffer(aad);
+    }
     const dec = await window.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv12), tagLength: 128 },
+      algo,
       rawKey32,
       toArrayBuffer(cipherAndTag)
     );
@@ -337,7 +352,7 @@ async function aesGcmDecrypt32(
   if (!(rawKey32 instanceof Uint8Array)) {
     throw new Error('Invalid AES key');
   }
-  return gcm(rawKey32, iv12).decrypt(cipherAndTag);
+  return gcm(rawKey32, iv12, aad && aad.length > 0 ? aad : undefined).decrypt(cipherAndTag);
 }
 
 async function derivePbkdf2WrapKey(password: string, keySaltHex: string): Promise<CryptoKey | Uint8Array> {
@@ -523,6 +538,7 @@ function openVaultDb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -531,6 +547,7 @@ function openVaultDb(): Promise<IDBDatabase | null> {
 
 async function persistVaultToIndexedDb(bundle96: Uint8Array): Promise<void> {
   if (!hasSubtleCrypto()) return;
+  let db: IDBDatabase | null = null;
   try {
     const pubB64 = publicKeyBase64FromBundle96(bundle96);
     const { ecdhKey, ecdsaKey } = await importBundle96AsCryptoKeys(bundle96, false);
@@ -538,49 +555,68 @@ async function persistVaultToIndexedDb(bundle96: Uint8Array): Promise<void> {
     vaultEcdsaKey = ecdsaKey;
     vaultPublicKeyB64 = pubB64;
 
-    const db = await openVaultDb();
+    db = await openVaultDb();
     if (!db) return;
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(VAULT_STORE_NAME, 'readwrite');
-      tx.objectStore(VAULT_STORE_NAME).put({
-        id: VAULT_RECORD_ID,
-        publicKeyB64: pubB64,
-        ecdhPrivateKey: ecdhKey,
-        ecdsaPrivateKey: ecdsaKey,
-        updatedAt: Date.now()
-      });
-      tx.oncomplete = () => {
-        db.close();
+      try {
+        const tx = db!.transaction(VAULT_STORE_NAME, 'readwrite');
+        tx.objectStore(VAULT_STORE_NAME).put({
+          id: VAULT_RECORD_ID,
+          publicKeyB64: pubB64,
+          ecdhPrivateKey: ecdhKey,
+          ecdsaPrivateKey: ecdsaKey,
+          updatedAt: Date.now()
+        });
+        tx.oncomplete = () => {
+          db?.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db?.close();
+          resolve();
+        };
+        tx.onabort = () => {
+          db?.close();
+          resolve();
+        };
+      } catch {
+        db?.close();
         resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      }
     });
   } catch {
-    // IndexedDB unavailable (e.g. private browsing)
+    db?.close();
   }
 }
 
 async function deleteVaultFromIndexedDb(): Promise<void> {
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openVaultDb();
+    db = await openVaultDb();
     if (!db) return;
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(VAULT_STORE_NAME, 'readwrite');
-      tx.objectStore(VAULT_STORE_NAME).delete(VAULT_RECORD_ID);
-      tx.oncomplete = () => {
-        db.close();
+      try {
+        const tx = db!.transaction(VAULT_STORE_NAME, 'readwrite');
+        tx.objectStore(VAULT_STORE_NAME).delete(VAULT_RECORD_ID);
+        tx.oncomplete = () => {
+          db?.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db?.close();
+          resolve();
+        };
+        tx.onabort = () => {
+          db?.close();
+          resolve();
+        };
+      } catch {
+        db?.close();
         resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      }
     });
   } catch {
-    // Ignore storage cleanup errors
+    db?.close();
   }
 }
 
@@ -599,9 +635,17 @@ export async function restoreVaultFromIndexedDb(expectedPublicKeyBase64?: string
     return false;
   }
 
-  if (!hasSubtleCrypto()) return false;
+  if (!hasSubtleCrypto()) {
+    clearUnlockedKey();
+    return false;
+  }
   const db = await openVaultDb();
-  if (!db) return false;
+  if (!db) {
+    vaultEcdhKey = null;
+    vaultEcdsaKey = null;
+    vaultPublicKeyB64 = null;
+    return false;
+  }
 
   const record = await new Promise<any>((resolve) => {
     try {
@@ -610,17 +654,27 @@ export async function restoreVaultFromIndexedDb(expectedPublicKeyBase64?: string
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
       tx.oncomplete = () => db.close();
+      tx.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(null);
+      };
     } catch {
+      db.close();
       resolve(null);
     }
   });
 
   if (!record || !record.ecdhPrivateKey || !record.ecdsaPrivateKey || !record.publicKeyB64) {
+    clearUnlockedKey();
     return false;
   }
 
   if (expectedPublicKeyBase64 && record.publicKeyB64 !== expectedPublicKeyBase64) {
-    await deleteVaultFromIndexedDb();
+    clearUnlockedKey();
     return false;
   }
 
@@ -793,41 +847,227 @@ async function deriveSharedSecretWithActiveIdentity(peerPub65: Uint8Array): Prom
   return ecdhSharedXNoble(bundle96.subarray(0, 32), peerPub65);
 }
 
+const DTVM2_MAGIC = [0x44, 0x54, 0x56, 0x4d, 0x32]; // "DTVM2"
+const DTVM2_HEADER_BYTES = 16;
+
+function isDtvm2Header(bytes: Uint8Array): boolean {
+  if (bytes.length < DTVM2_HEADER_BYTES) return false;
+  for (let i = 0; i < 5; i++) {
+    if (bytes[i] !== DTVM2_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+function deriveChunkIv12(baseIv12: Uint8Array, chunkIndex: number): Uint8Array {
+  const out = new Uint8Array(baseIv12);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const prev = view.getUint32(8, false);
+  view.setUint32(8, (prev ^ (chunkIndex >>> 0)) >>> 0, false);
+  return out;
+}
+
+function buildChunkAad5(chunkIndex: number, isLast: boolean): Uint8Array {
+  const aad = new Uint8Array(5);
+  const view = new DataView(aad.buffer);
+  view.setUint32(0, chunkIndex >>> 0, false);
+  aad[4] = isLast ? 1 : 0;
+  return aad;
+}
+
+export class VoicemailStreamDecryptor {
+  private aesKey: CryptoKey | Uint8Array | null = null;
+  private baseIv12: Uint8Array | null = null;
+  private buffer: Uint8Array = new Uint8Array(0);
+  private headerParsed = false;
+  private chunkSize = 0;
+  private totalChunks = 0;
+  private totalPlainBytes = 0;
+  private nextChunkIdx = 0;
+  private decryptedPlainBytes = 0;
+
+  public async init(ephemeralPublicKey: string, ivHexOrB64: string): Promise<void> {
+    if (!isPrivateKeyUnlocked()) {
+      throw new Error('Private key is locked. Unlock your Zero-Access Vault to stream voicemail.');
+    }
+    const ephPub65 = validateRawPubKey65(ephemeralPublicKey);
+    const sharedSecret = await deriveSharedSecretWithActiveIdentity(ephPub65);
+    try {
+      this.aesKey = await deriveHkdfAesGcmKey(
+        sharedSecret,
+        utf8ToBytes('decatone-vm-ecies-v2'),
+        utf8ToBytes('voicemail-chunked-aes256gcm'),
+        ['decrypt']
+      );
+    } finally {
+      sharedSecret.fill(0);
+    }
+    this.baseIv12 = decodeHexOrBase64(ivHexOrB64, 12);
+  }
+
+  public async pushBytes(chunk: Uint8Array): Promise<{ plainChunks: Uint8Array[]; done: boolean; totalPlainBytes: number }> {
+    if (!this.aesKey || !this.baseIv12) {
+      throw new Error('VoicemailStreamDecryptor not initialized');
+    }
+
+    const maxBufferBytes = this.headerParsed ? Math.max(this.chunkSize, 65536) + 65536 : 4 * 1024 * 1024;
+    if (chunk.length > 0) {
+      if (this.buffer.length + chunk.length > maxBufferBytes) {
+        throw new Error('DTVM2 voicemail buffer size limit exceeded');
+      }
+      const merged = new Uint8Array(this.buffer.length + chunk.length);
+      merged.set(this.buffer, 0);
+      merged.set(chunk, this.buffer.length);
+      this.buffer = merged;
+    }
+
+    let offset = 0;
+    if (!this.headerParsed) {
+      if (this.buffer.length < DTVM2_HEADER_BYTES) {
+        return { plainChunks: [], done: false, totalPlainBytes: 0 };
+      }
+      if (!isDtvm2Header(this.buffer)) {
+        throw new Error('Invalid DTVM2 voicemail stream header');
+      }
+      const hv = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength);
+      const chunkSize = hv.getUint16(6, false);
+      this.totalChunks = hv.getUint32(8, false);
+      this.totalPlainBytes = hv.getUint32(12, false);
+      if (chunkSize < 1024 || chunkSize > 65536 || this.totalChunks === 0 || this.totalPlainBytes === 0) {
+        throw new Error('Corrupt DTVM2 header metadata');
+      }
+      this.chunkSize = chunkSize;
+      this.headerParsed = true;
+      offset = DTVM2_HEADER_BYTES;
+    }
+
+    const plainChunks: Uint8Array[] = [];
+    while (this.nextChunkIdx < this.totalChunks) {
+      if (offset + 4 > this.buffer.length) break;
+      const rv = new DataView(this.buffer.buffer, this.buffer.byteOffset + offset, 4);
+      const ctLen = rv.getUint32(0, false);
+      if (ctLen === 0 || ctLen > this.chunkSize) {
+        throw new Error(`Invalid DTVM2 chunk length: ${ctLen}`);
+      }
+      const needed = 4 + 16 + ctLen;
+      if (offset + needed > this.buffer.length) break;
+
+      const tag16 = this.buffer.subarray(offset + 4, offset + 20);
+      const ct = this.buffer.subarray(offset + 20, offset + needed);
+      const combined = new Uint8Array(ctLen + 16);
+      combined.set(ct, 0);
+      combined.set(tag16, ctLen);
+
+      const isLast = this.nextChunkIdx === this.totalChunks - 1;
+      const chunkIv = deriveChunkIv12(this.baseIv12, this.nextChunkIdx);
+      const aad5 = buildChunkAad5(this.nextChunkIdx, isLast);
+      const plain = await aesGcmDecrypt32(this.aesKey, chunkIv, combined, aad5);
+
+      plainChunks.push(plain);
+      this.decryptedPlainBytes += plain.length;
+      this.nextChunkIdx++;
+      offset += needed;
+    }
+
+    if (offset > 0) {
+      this.buffer = this.buffer.slice(offset);
+    }
+
+    const done = this.nextChunkIdx >= this.totalChunks;
+    if (done) {
+      if (this.buffer.length > 0 || this.decryptedPlainBytes !== this.totalPlainBytes) {
+        throw new Error('Voicemail stream size or trailing byte mismatch');
+      }
+    }
+
+    return { plainChunks, done, totalPlainBytes: this.totalPlainBytes };
+  }
+
+  public destroy(): void {
+    if (this.aesKey instanceof Uint8Array) this.aesKey.fill(0);
+    if (this.baseIv12) this.baseIv12.fill(0);
+    this.aesKey = null;
+    this.baseIv12 = null;
+    this.buffer = new Uint8Array(0);
+  }
+}
+
 export async function decryptVoicemailPayload(payload: {
   ephemeralPublicKey: string;
   iv: string;
-  tag: string;
+  tag?: string;
   ciphertextBase64?: string;
   ciphertext?: string;
+  ciphertextBytes?: Uint8Array | ArrayBuffer;
 }): Promise<ArrayBuffer> {
   if (!isPrivateKeyUnlocked()) {
     throw new Error('Private key is locked. Please unlock your Zero-Access Vault with your password.');
   }
 
-  const cipherB64 = payload.ciphertextBase64 ?? payload.ciphertext;
-  if (!cipherB64) {
-    throw new Error('Missing encrypted voicemail ciphertext');
+  let cipherBytes: Uint8Array;
+  if (payload.ciphertextBytes instanceof Uint8Array) {
+    cipherBytes = payload.ciphertextBytes;
+  } else if (payload.ciphertextBytes instanceof ArrayBuffer) {
+    cipherBytes = new Uint8Array(payload.ciphertextBytes);
+  } else {
+    const cipherB64 = payload.ciphertextBase64 ?? payload.ciphertext;
+    if (!cipherB64) {
+      throw new Error('Missing encrypted voicemail ciphertext');
+    }
+    cipherBytes = base64ToBytes(cipherB64);
+  }
+
+  // Detect DTVM2 chunked ECIES container automatically
+  if (isDtvm2Header(cipherBytes)) {
+    const decryptor = new VoicemailStreamDecryptor();
+    try {
+      await decryptor.init(payload.ephemeralPublicKey, payload.iv);
+      const { plainChunks, done, totalPlainBytes } = await decryptor.pushBytes(cipherBytes);
+      if (!done) {
+        throw new Error('Truncated DTVM2 chunked voicemail container');
+      }
+      const out = new Uint8Array(totalPlainBytes);
+      let pos = 0;
+      for (const ch of plainChunks) {
+        out.set(ch, pos);
+        pos += ch.length;
+      }
+      return toArrayBuffer(out);
+    } finally {
+      decryptor.destroy();
+    }
+  }
+
+  if (!payload.tag) {
+    throw new Error('Missing authentication tag for legacy voicemail payload');
   }
 
   const ephPub65 = validateRawPubKey65(payload.ephemeralPublicKey);
   const sharedSecret = await deriveSharedSecretWithActiveIdentity(ephPub65);
-  const aesKey = await deriveHkdfAesGcmKey(
-    sharedSecret,
-    utf8ToBytes('decatone-vm-ecies-v1'),
-    utf8ToBytes('voicemail-aes256gcm'),
-    ['decrypt']
-  );
+  let aesKey: CryptoKey | Uint8Array;
+  try {
+    aesKey = await deriveHkdfAesGcmKey(
+      sharedSecret,
+      utf8ToBytes('decatone-vm-ecies-v1'),
+      utf8ToBytes('voicemail-aes256gcm'),
+      ['decrypt']
+    );
+  } finally {
+    sharedSecret.fill(0);
+  }
 
   const ivBytes = decodeHexOrBase64(payload.iv, 12);
   const tagBytes = decodeHexOrBase64(payload.tag, 16);
-  const cipherBytes = base64ToBytes(cipherB64);
 
   const combined = new Uint8Array(cipherBytes.length + tagBytes.length);
   combined.set(cipherBytes, 0);
   combined.set(tagBytes, cipherBytes.length);
 
-  const plainBytes = await aesGcmDecrypt32(aesKey, ivBytes, combined);
-  return toArrayBuffer(plainBytes);
+  try {
+    const plainBytes = await aesGcmDecrypt32(aesKey, ivBytes, combined);
+    return toArrayBuffer(plainBytes);
+  } finally {
+    if (aesKey instanceof Uint8Array) aesKey.fill(0);
+  }
 }
 
 /**
@@ -855,18 +1095,32 @@ export async function wrapUserKeyForDevice(devicePublicKeyBase64: string): Promi
   } else {
     const gen = generateP256BundleAndPub();
     ephPub65 = gen.pub65;
-    sharedSecret = ecdhSharedXNoble(gen.bundle96.subarray(0, 32), devicePub65);
+    try {
+      sharedSecret = ecdhSharedXNoble(gen.bundle96.subarray(0, 32), devicePub65);
+    } finally {
+      gen.bundle96.fill(0);
+    }
   }
 
-  const aesKey = await deriveHkdfAesGcmKey(
-    sharedSecret,
-    utf8ToBytes('decatone-dev-wrap-v1'),
-    utf8ToBytes('device-vm-key'),
-    ['encrypt']
-  );
+  let aesKey: CryptoKey | Uint8Array | null = null;
+  try {
+    aesKey = await deriveHkdfAesGcmKey(
+      sharedSecret,
+      utf8ToBytes('decatone-dev-wrap-v1'),
+      utf8ToBytes('device-vm-key'),
+      ['encrypt']
+    );
+  } finally {
+    sharedSecret.fill(0);
+  }
 
   const iv12 = randomBytes(12);
-  const encryptedBytes = await aesGcmEncrypt32(aesKey, iv12, bundle96);
+  let encryptedBytes: Uint8Array;
+  try {
+    encryptedBytes = await aesGcmEncrypt32(aesKey, iv12, bundle96);
+  } finally {
+    if (aesKey instanceof Uint8Array) aesKey.fill(0);
+  }
   const cipher96 = encryptedBytes.subarray(0, 96);
   const tag16 = encryptedBytes.subarray(96, 112);
 
@@ -963,12 +1217,163 @@ export async function verifyPeerEphemeralKey(params: {
   }
 }
 
-export async function computeSafetyWords(mediaKey32: Uint8Array, callId: string): Promise<string> {
-  const derived = await deriveHkdfRaw32(mediaKey32, utf8ToBytes(callId), utf8ToBytes('decatone-sas-v1'));
-  const w1 = SAFETY_WORDS[derived[0] & 0xff];
-  const w2 = SAFETY_WORDS[derived[1] & 0xff];
-  return `${w1} ${w2}`;
+export const CALL_CODEC_PCM16 = 0;
+export const CALL_CODEC_IMA_ADPCM = 1;
+export const CALL_CODEC_OPUS = 2;
+
+export interface PublicKeyFingerprint {
+  hex: string;
+  words: string;
+  wordIndices: [number, number];
 }
+
+export function computePublicKeyFingerprint(pubKeyBase64: string): PublicKeyFingerprint | null {
+  if (typeof pubKeyBase64 !== 'string' || !pubKeyBase64.trim()) return null;
+  try {
+    const raw = validateRawPubKey65(pubKeyBase64.trim());
+    const digest = sha256(raw);
+    const groups: string[] = [];
+    for (let i = 0; i < 8; i += 2) {
+      const hexByte = ((digest[i] << 8) | digest[i + 1]).toString(16).padStart(4, '0').toUpperCase();
+      groups.push(hexByte);
+    }
+    const idx1 = digest[0] & 0xff;
+    const idx2 = digest[1] & 0xff;
+    return {
+      hex: groups.join('-'),
+      words: `${SAFETY_WORDS[idx1]} ${SAFETY_WORDS[idx2]}`,
+      wordIndices: [idx1, idx2]
+    };
+  } catch {
+    return null;
+  }
+}
+
+const TOFU_STORAGE_KEY_PREFIX = 'decatone_tofu_pins_v2_';
+const LEGACY_TOFU_STORAGE_KEY = 'decatone_tofu_pins_v1';
+
+function getActiveTofuStorageKey(): string {
+  const activePub = vaultPublicKeyB64 || (memoryUnlockedKeyBundle?.length === 96 ? publicKeyBase64FromBundle96(memoryUnlockedKeyBundle) : null);
+  if (activePub) {
+    const fp = computePublicKeyFingerprint(activePub);
+    if (fp) {
+      return `${TOFU_STORAGE_KEY_PREFIX}${fp.hex}`;
+    }
+  }
+  return LEGACY_TOFU_STORAGE_KEY;
+}
+
+export function canonicalTofuPeerId(peerDeviceId: string): string {
+  const m = /^WEB-(?:MON-)?(\d+)-/.exec(String(peerDeviceId || ''));
+  return m ? `WEB-${m[1]}` : String(peerDeviceId || '');
+}
+
+function readTofuPins(): Record<string, string> {
+  const storageKey = getActiveTofuStorageKey();
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.assign(Object.create(null), parsed) : Object.create(null);
+    }
+    if (storageKey !== LEGACY_TOFU_STORAGE_KEY) {
+      const legacyRaw = window.localStorage.getItem(LEGACY_TOFU_STORAGE_KEY);
+      if (legacyRaw) {
+        const parsedLegacy = JSON.parse(legacyRaw);
+        if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
+          return Object.assign(Object.create(null), parsedLegacy);
+        }
+      }
+    }
+    return Object.create(null);
+  } catch {
+    return Object.create(null);
+  }
+}
+
+function writeTofuPins(pins: Record<string, string>): void {
+  try {
+    const plainCopy: Record<string, string> = {};
+    for (const key of Object.keys(pins)) {
+      if (Object.prototype.hasOwnProperty.call(pins, key) && typeof pins[key] === 'string') {
+        plainCopy[key] = pins[key];
+      }
+    }
+    window.localStorage.setItem(getActiveTofuStorageKey(), JSON.stringify(plainCopy));
+  } catch {
+    // Ignore storage quota or headless sandbox issues
+  }
+}
+
+export interface TofuCheckResult {
+  status: 'trusted' | 'pinned_new' | 'changed';
+  peerKeyId: string;
+  previousKey?: string;
+  oldFingerprint: PublicKeyFingerprint | null;
+  newFingerprint: PublicKeyFingerprint | null;
+}
+
+export function getPinnedPeerIdentity(peerDeviceId: string): string | null {
+  const peerKeyId = canonicalTofuPeerId(peerDeviceId);
+  const pins = readTofuPins();
+  return Object.prototype.hasOwnProperty.call(pins, peerKeyId) ? pins[peerKeyId] : null;
+}
+
+export function checkOrPinPeerIdentity(peerDeviceId: string, identityPubB64: string): TofuCheckResult {
+  const peerKeyId = canonicalTofuPeerId(peerDeviceId);
+  const cleanPub = String(identityPubB64 || '').trim();
+  const newFingerprint = computePublicKeyFingerprint(cleanPub);
+  const pins = readTofuPins();
+  const existing = Object.prototype.hasOwnProperty.call(pins, peerKeyId) ? pins[peerKeyId] : undefined;
+
+  if (!existing) {
+    pins[peerKeyId] = cleanPub;
+    writeTofuPins(pins);
+    return { status: 'pinned_new', peerKeyId, oldFingerprint: null, newFingerprint };
+  }
+  if (existing === cleanPub) {
+    return { status: 'trusted', peerKeyId, oldFingerprint: newFingerprint, newFingerprint };
+  }
+  return {
+    status: 'changed',
+    peerKeyId,
+    previousKey: existing,
+    oldFingerprint: computePublicKeyFingerprint(existing),
+    newFingerprint
+  };
+}
+
+export function forceRepinPeerIdentity(peerDeviceId: string, identityPubB64: string): void {
+  const peerKeyId = canonicalTofuPeerId(peerDeviceId);
+  const pins = readTofuPins();
+  pins[peerKeyId] = String(identityPubB64 || '').trim();
+  writeTofuPins(pins);
+}
+
+export function clearTofuPins(): void {
+  try {
+    window.localStorage.removeItem(getActiveTofuStorageKey());
+    window.localStorage.removeItem(LEGACY_TOFU_STORAGE_KEY);
+  } catch {}
+}
+
+export async function computeSafetyWordIndices(mediaKey32: Uint8Array, callId: string): Promise<[number, number]> {
+  const derived = await deriveHkdfRaw32(mediaKey32, utf8ToBytes(callId), utf8ToBytes('decatone-sas-v1'));
+  return [derived[0] & 0xff, derived[1] & 0xff];
+}
+
+export async function computeSafetyWords(mediaKey32: Uint8Array, callId: string): Promise<string> {
+  const [idx1, idx2] = await computeSafetyWordIndices(mediaKey32, callId);
+  return `${SAFETY_WORDS[idx1]} ${SAFETY_WORDS[idx2]}`;
+}
+
+interface ReplayWindowState {
+  initialized: boolean;
+  highestSeq: bigint;
+  bitmap: bigint;
+}
+
+const REPLAY_MASK_64 = (1n << 64n) - 1n;
 
 export class CallE2eeSession {
   private readonly callId: string;
@@ -980,7 +1385,9 @@ export class CallE2eeSession {
   private mediaKeyBytes: Uint8Array | null = null;
   private mediaActiveKey: CryptoKey | Uint8Array | null = null;
   private mediaKeysById = new Map<number, CryptoKey | Uint8Array>();
+  private replayWindows = new Map<string, ReplayWindowState>();
   private safetyCode: string | null = null;
+  private safetyWordIndices: [number, number] | null = null;
   private safetyHex: string | null = null;
   private readonly ivSalt4: Uint8Array;
   private txCounterHi = 0;
@@ -992,12 +1399,19 @@ export class CallE2eeSession {
     this.ivSalt4 = randomBytes(4);
   }
 
+  public getCallId(): string {
+    return this.callId;
+  }
+
   public isLeader(): boolean {
     return this.keyLeader;
   }
 
-  public promoteToLeader(): void {
+  public async promoteToLeader(): Promise<string> {
     this.keyLeader = true;
+    const nextKeyId = (this.keyId % 255) + 1;
+    const freshKey = randomBytes(32);
+    return this.installMediaKey(nextKeyId, freshKey);
   }
 
   public isReady(): boolean {
@@ -1012,8 +1426,33 @@ export class CallE2eeSession {
     return this.safetyCode;
   }
 
+  public getSafetyWordIndices(): [number, number] | null {
+    return this.safetyWordIndices;
+  }
+
   public getSafetyHex(): string | null {
     return this.safetyHex;
+  }
+
+  public destroy(): void {
+    if (this.mediaKeyBytes) {
+      this.mediaKeyBytes.fill(0);
+      this.mediaKeyBytes = null;
+    }
+    if (this.ephBundle96) {
+      this.ephBundle96.fill(0);
+      this.ephBundle96 = null;
+    }
+    for (const k of this.mediaKeysById.values()) {
+      if (k instanceof Uint8Array) k.fill(0);
+    }
+    this.mediaKeysById.clear();
+    this.replayWindows.clear();
+    this.mediaActiveKey = null;
+    this.ephCryptoPair = null;
+    this.safetyCode = null;
+    this.safetyWordIndices = null;
+    this.safetyHex = null;
   }
 
   public async init(): Promise<void> {
@@ -1064,6 +1503,12 @@ export class CallE2eeSession {
       const oldestKeyId = this.mediaKeysById.keys().next().value;
       if (oldestKeyId !== undefined) {
         this.mediaKeysById.delete(oldestKeyId);
+        const evictedPrefix = `${oldestKeyId}:`;
+        for (const rKey of Array.from(this.replayWindows.keys())) {
+          if (rKey.startsWith(evictedPrefix)) {
+            this.replayWindows.delete(rKey);
+          }
+        }
       }
     }
 
@@ -1072,7 +1517,8 @@ export class CallE2eeSession {
     const p1 = hashBytes[1].toString(16).padStart(2, '0').toUpperCase();
     const p2 = hashBytes[2].toString(16).padStart(2, '0').toUpperCase();
     this.safetyHex = `${p0}-${p1}-${p2}`;
-    this.safetyCode = await computeSafetyWords(keyCopy, this.callId);
+    this.safetyWordIndices = await computeSafetyWordIndices(keyCopy, this.callId);
+    this.safetyCode = `${SAFETY_WORDS[this.safetyWordIndices[0]]} ${SAFETY_WORDS[this.safetyWordIndices[1]]}`;
     return this.safetyCode;
   }
 
@@ -1105,29 +1551,39 @@ export class CallE2eeSession {
     }
 
     const sharedSecret = await this.deriveCallSharedSecret(peerPublicKeyBase64);
-    const wrapKey = await deriveHkdfAesGcmKey(
-      sharedSecret,
-      utf8ToBytes(this.callId),
-      utf8ToBytes('decatone-call-key-v1'),
-      ['encrypt']
-    );
+    let wrapKey: CryptoKey | Uint8Array;
+    try {
+      wrapKey = await deriveHkdfAesGcmKey(
+        sharedSecret,
+        utf8ToBytes(this.callId),
+        utf8ToBytes('decatone-call-key-v1'),
+        ['encrypt']
+      );
+    } finally {
+      sharedSecret.fill(0);
+    }
 
     const plain33 = new Uint8Array(33);
     plain33[0] = this.keyId & 0xff;
     plain33.set(this.mediaKeyBytes, 1);
 
     const iv12 = randomBytes(12);
-    const encryptedBytes = await aesGcmEncrypt32(wrapKey, iv12, plain33);
-    const cipher33 = encryptedBytes.subarray(0, 33);
-    const tag16 = encryptedBytes.subarray(33, 49);
+    try {
+      const encryptedBytes = await aesGcmEncrypt32(wrapKey, iv12, plain33);
+      const cipher33 = encryptedBytes.subarray(0, 33);
+      const tag16 = encryptedBytes.subarray(33, 49);
 
-    return {
-      keyId: this.keyId,
-      iv: bytesToBase64(iv12),
-      tag: bytesToBase64(tag16),
-      wrappedKey: bytesToBase64(cipher33),
-      senderPublicKey: this.publicKeyB64
-    };
+      return {
+        keyId: this.keyId,
+        iv: bytesToBase64(iv12),
+        tag: bytesToBase64(tag16),
+        wrappedKey: bytesToBase64(cipher33),
+        senderPublicKey: this.publicKeyB64
+      };
+    } finally {
+      plain33.fill(0);
+      if (wrapKey instanceof Uint8Array) wrapKey.fill(0);
+    }
   }
 
   public async receiveWrappedMediaKey(payload: {
@@ -1138,12 +1594,17 @@ export class CallE2eeSession {
     senderPublicKey: string;
   }): Promise<string> {
     const sharedSecret = await this.deriveCallSharedSecret(payload.senderPublicKey);
-    const wrapKey = await deriveHkdfAesGcmKey(
-      sharedSecret,
-      utf8ToBytes(this.callId),
-      utf8ToBytes('decatone-call-key-v1'),
-      ['decrypt']
-    );
+    let wrapKey: CryptoKey | Uint8Array;
+    try {
+      wrapKey = await deriveHkdfAesGcmKey(
+        sharedSecret,
+        utf8ToBytes(this.callId),
+        utf8ToBytes('decatone-call-key-v1'),
+        ['decrypt']
+      );
+    } finally {
+      sharedSecret.fill(0);
+    }
 
     const iv12 = base64ToBytes(payload.iv);
     const tag16 = base64ToBytes(payload.tag);
@@ -1153,14 +1614,24 @@ export class CallE2eeSession {
     combined.set(cipher33, 0);
     combined.set(tag16, cipher33.length);
 
-    const plain = await aesGcmDecrypt32(wrapKey, iv12, combined);
+    let plain: Uint8Array;
+    try {
+      plain = await aesGcmDecrypt32(wrapKey, iv12, combined);
+    } finally {
+      if (wrapKey instanceof Uint8Array) wrapKey.fill(0);
+    }
     if (plain.length !== 33) {
+      plain.fill(0);
       throw new Error(`Invalid unwrapped call key payload length: ${plain.length}`);
     }
 
     const receivedKeyId = plain[0];
     const mediaKey = plain.subarray(1, 33);
-    return this.installMediaKey(receivedKeyId, mediaKey);
+    try {
+      return await this.installMediaKey(receivedKeyId, mediaKey);
+    } finally {
+      plain.fill(0);
+    }
   }
 
   private nextFrameIv(): Uint8Array {
@@ -1177,45 +1648,130 @@ export class CallE2eeSession {
     return iv;
   }
 
-  public async encryptPcmFrame(int16Buffer: Int16Array): Promise<Uint8Array> {
+  private isReplayCandidate(mapKey: string, seq: bigint): boolean {
+    const st = this.replayWindows.get(mapKey);
+    if (!st || !st.initialized) return false;
+    if (seq > st.highestSeq) return false;
+    const diff = st.highestSeq - seq;
+    if (diff >= 64n) return true;
+    return ((st.bitmap >> diff) & 1n) !== 0n;
+  }
+
+  private checkAndCommitReplaySync(mapKey: string, seq: bigint): boolean {
+    let st = this.replayWindows.get(mapKey);
+    if (!st) {
+      if (this.replayWindows.size >= 64) {
+        const oldestKey = this.replayWindows.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.replayWindows.delete(oldestKey);
+        }
+      }
+      st = { initialized: false, highestSeq: 0n, bitmap: 0n };
+      this.replayWindows.set(mapKey, st);
+    }
+
+    if (!st.initialized) {
+      st.initialized = true;
+      st.highestSeq = seq;
+      st.bitmap = 1n;
+      return true;
+    }
+
+    if (seq > st.highestSeq) {
+      const shift = seq - st.highestSeq;
+      st.bitmap = shift >= 64n ? 1n : ((st.bitmap << shift) & REPLAY_MASK_64) | 1n;
+      st.highestSeq = seq;
+      return true;
+    }
+
+    const diff = st.highestSeq - seq;
+    if (diff >= 64n || ((st.bitmap >> diff) & 1n) !== 0n) {
+      return false;
+    }
+    st.bitmap |= 1n << diff;
+    return true;
+  }
+
+  public async encryptCodecFrame(payload: Uint8Array, codecId: number): Promise<Uint8Array> {
     if (!this.mediaActiveKey) {
       throw new Error('Media key not established');
     }
 
+    const cleanCodec = codecId & 0xff;
+    const cleanKeyId = this.keyId & 0xff;
     const iv12 = this.nextFrameIv();
-    const pcmBytes = new Uint8Array(int16Buffer.buffer, int16Buffer.byteOffset, int16Buffer.byteLength);
-    const encryptedBytes = await aesGcmEncrypt32(this.mediaActiveKey, iv12, pcmBytes);
+
+    if (cleanCodec === CALL_CODEC_PCM16) {
+      const encryptedBytes = await aesGcmEncrypt32(this.mediaActiveKey, iv12, payload);
+      const cipherLen = encryptedBytes.length - 16;
+      const cipher = encryptedBytes.subarray(0, cipherLen);
+      const tag16 = encryptedBytes.subarray(cipherLen, encryptedBytes.length);
+
+      // [0x01][keyId(1B)][iv(12B)][tag(16B)][ciphertext...]
+      const frame = new Uint8Array(30 + cipherLen);
+      frame[0] = 0x01;
+      frame[1] = cleanKeyId;
+      frame.set(iv12, 2);
+      frame.set(tag16, 14);
+      frame.set(cipher, 30);
+      return frame;
+    }
+
+    // Codec-tagged frame: [0x05][codecId(1B)][keyId(1B)][iv(12B)][tag(16B)][ciphertext...] with 2B AAD
+    const aad2 = new Uint8Array([cleanCodec, cleanKeyId]);
+    const encryptedBytes = await aesGcmEncrypt32(this.mediaActiveKey, iv12, payload, aad2);
     const cipherLen = encryptedBytes.length - 16;
     const cipher = encryptedBytes.subarray(0, cipherLen);
     const tag16 = encryptedBytes.subarray(cipherLen, encryptedBytes.length);
 
-    // [0x01][keyId(1B)][iv(12B)][tag(16B)][ciphertext...]
-    const frame = new Uint8Array(30 + cipherLen);
-    frame[0] = 0x01;
-    frame[1] = this.keyId & 0xff;
-    frame.set(iv12, 2);
-    frame.set(tag16, 14);
-    frame.set(cipher, 30);
+    const frame = new Uint8Array(31 + cipherLen);
+    frame[0] = 0x05;
+    frame[1] = cleanCodec;
+    frame[2] = cleanKeyId;
+    frame.set(iv12, 3);
+    frame.set(tag16, 15);
+    frame.set(cipher, 31);
     return frame;
   }
 
-  public async decryptPcmFrameWithSlot(
+  public async encryptPcmFrame(int16Buffer: Int16Array): Promise<Uint8Array> {
+    const pcmBytes = new Uint8Array(int16Buffer.buffer, int16Buffer.byteOffset, int16Buffer.byteLength);
+    return this.encryptCodecFrame(pcmBytes, CALL_CODEC_PCM16);
+  }
+
+  public async decryptAudioFrameWithSlot(
     frameBytes: Uint8Array
-  ): Promise<{ senderSlot: number; pcm: Int16Array } | null> {
-    if (frameBytes.length < 32) return null;
+  ): Promise<{ senderSlot: number; codecId: number; payload: Uint8Array } | null> {
+    if (frameBytes.length < 31) return null;
 
     let senderSlot = 0;
+    let codecId = CALL_CODEC_PCM16;
     let offset = 1;
-    if (frameBytes[0] === 0x04) {
-      if (frameBytes.length <= 31) return null;
+    let aad: Uint8Array | undefined;
+
+    if (frameBytes[0] === 0x01) {
+      offset = 1;
+    } else if (frameBytes[0] === 0x04) {
+      if (frameBytes.length < 32) return null;
       senderSlot = frameBytes[1];
       offset = 2;
-    } else if (frameBytes[0] !== 0x01) {
+    } else if (frameBytes[0] === 0x05) {
+      if (frameBytes.length < 32) return null;
+      codecId = frameBytes[1];
+      offset = 2;
+      aad = new Uint8Array([codecId, frameBytes[offset]]);
+    } else if (frameBytes[0] === 0x06) {
+      if (frameBytes.length < 33) return null;
+      senderSlot = frameBytes[1];
+      codecId = frameBytes[2];
+      offset = 3;
+      aad = new Uint8Array([codecId, frameBytes[offset]]);
+    } else {
       return null;
     }
 
     const frameKeyId = frameBytes[offset];
-    const key = this.mediaKeysById.get(frameKeyId) || this.mediaActiveKey;
+    const key = this.mediaKeysById.get(frameKeyId) || (frameKeyId === this.keyId ? this.mediaActiveKey : null);
     if (!key) return null;
 
     const iv12 = frameBytes.subarray(offset + 1, offset + 13);
@@ -1223,18 +1779,36 @@ export class CallE2eeSession {
     const cipher = frameBytes.subarray(offset + 29);
     if (cipher.length === 0) return null;
 
+    // Anti-Replay keyed by (frameKeyId, authenticated iv12[0..3] senderSalt) with atomic post-decrypt re-check/commit
+    const view = new DataView(iv12.buffer, iv12.byteOffset, iv12.byteLength);
+    const senderSalt = view.getUint32(0, false);
+    const seq = (BigInt(view.getUint32(4, false)) << 32n) | BigInt(view.getUint32(8, false));
+    const replayMapKey = `${frameKeyId}:${senderSalt}`;
+    if (this.isReplayCandidate(replayMapKey, seq)) return null;
+
     const combined = new Uint8Array(cipher.length + 16);
     combined.set(cipher, 0);
     combined.set(tag16, cipher.length);
 
     try {
-      const decryptedBytes = await aesGcmDecrypt32(key, iv12, combined);
-      const validByteLen = decryptedBytes.byteLength - (decryptedBytes.byteLength % 2);
-      const pcmBuf = decryptedBytes.buffer.slice(decryptedBytes.byteOffset, decryptedBytes.byteOffset + validByteLen);
-      return { senderSlot, pcm: new Int16Array(pcmBuf) };
+      const decryptedBytes = await aesGcmDecrypt32(key, iv12, combined, aad);
+      if (!this.checkAndCommitReplaySync(replayMapKey, seq)) {
+        return null;
+      }
+      return { senderSlot, codecId, payload: decryptedBytes };
     } catch {
       return null;
     }
+  }
+
+  public async decryptPcmFrameWithSlot(
+    frameBytes: Uint8Array
+  ): Promise<{ senderSlot: number; pcm: Int16Array } | null> {
+    const res = await this.decryptAudioFrameWithSlot(frameBytes);
+    if (!res || res.codecId !== CALL_CODEC_PCM16) return null;
+    const validByteLen = res.payload.byteLength - (res.payload.byteLength % 2);
+    const pcmBuf = res.payload.buffer.slice(res.payload.byteOffset, res.payload.byteOffset + validByteLen);
+    return { senderSlot: res.senderSlot, pcm: new Int16Array(pcmBuf) };
   }
 
   public async decryptPcmFrame(frameBytes: Uint8Array): Promise<Int16Array | null> {

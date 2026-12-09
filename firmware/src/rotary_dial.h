@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 #include "config.h"
 
 typedef void (*DigitDialedCallback)(char digit, float pps, float breakRatio, uint32_t pulseCount);
@@ -10,7 +11,7 @@ class RotaryDialManager {
 public:
   void begin(DigitDialedCallback digitCb, HookStateCallback hookCb, HookFlashCallback flashCb = nullptr);
   void update();
-  bool isOffHook() const { return m_currentOffHook; }
+  bool isOffHook() const { return m_currentOffHook.load(std::memory_order_acquire); }
 
   // Interrupt Service Routines for high-speed rotary mechanical contacts
   static void IRAM_ATTR handlePulseInterrupt();
@@ -21,7 +22,7 @@ private:
   HookStateCallback m_hookCallback = nullptr;
   HookFlashCallback m_flashCallback = nullptr;
 
-  bool m_currentOffHook = false;
+  std::atomic<bool> m_currentOffHook{false};
   bool m_debouncedOffHook = false;
   bool m_lastRawOffHook = false;
   uint32_t m_lastHookBounceTime = 0;
@@ -32,18 +33,18 @@ private:
   void syncIsrOffHookGate(bool allowPulses);
   void resetPulseCounters();
 
-  // Shared ISR Pulse & Rhythm Tracking (protected by s_mux)
+  // Shared ISR Pulse & Rhythm Tracking (protected by s_mux, microsecond resolution)
   static portMUX_TYPE s_mux;
   static volatile uint32_t s_pulseCount;
-  static volatile uint32_t s_firstPulseTime;
-  static volatile uint32_t s_lastPulseTime;
-  static volatile uint32_t s_totalBreakDurationMs;
-  static volatile uint32_t s_pulseBreakStart;
-  static volatile uint32_t s_totalMakeDurationMs;
-  static volatile uint32_t s_lastMakeStart;
+  static volatile int64_t s_firstPulseTimeUs;
+  static volatile int64_t s_lastPulseTimeUs;
+  static volatile int64_t s_totalBreakDurationUs;
+  static volatile int64_t s_pulseBreakStartUs;
+  static volatile int64_t s_totalMakeDurationUs;
+  static volatile int64_t s_lastMakeStartUs;
   static volatile bool s_offNormalActive;
   static volatile bool s_offNormalSeen;
-  static volatile uint32_t s_offNormalReleaseTime;
+  static volatile int64_t s_offNormalReleaseTimeUs;
   static volatile bool s_offHookGate;
 };
 

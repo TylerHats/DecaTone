@@ -16,27 +16,34 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [faviconUrl, setFaviconUrl] = useState('/branding/favicon.png');
   const [navbarIconUrl, setNavbarIconUrl] = useState('');
 
+  const isSafeAssetUrl = useCallback((url: unknown): url is string => {
+    if (typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    return /^\/(?!\/)/.test(trimmed) || /^https?:\/\//i.test(trimmed);
+  }, []);
+
   const refreshBranding = useCallback(async () => {
     try {
       const res = await fetch('/api/branding/public');
       if (res.ok) {
         const data = await res.json();
         if (data.app_name) setAppName(data.app_name);
-        if (data.logo_url) setLogoUrl(data.logo_url);
+        if (isSafeAssetUrl(data.logo_url)) setLogoUrl(data.logo_url.trim());
         else setLogoUrl('/branding/logo.png');
 
-        if (data.favicon_url) {
-          setFaviconUrl(data.favicon_url);
+        if (isSafeAssetUrl(data.favicon_url)) {
+          const safeFavicon = data.favicon_url.trim();
+          setFaviconUrl(safeFavicon);
           let link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
           if (!link) {
             link = document.createElement('link');
             link.rel = 'icon';
             document.getElementsByTagName('head')[0].appendChild(link);
           }
-          link.href = data.favicon_url;
+          link.href = safeFavicon;
         }
-        if (data.navbar_icon_url) {
-          setNavbarIconUrl(data.navbar_icon_url);
+        if (isSafeAssetUrl(data.navbar_icon_url)) {
+          setNavbarIconUrl(data.navbar_icon_url.trim());
         } else {
           setNavbarIconUrl('');
         }
@@ -45,7 +52,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // Ignore offline fetch failure
     }
-  }, []);
+  }, [isSafeAssetUrl]);
 
   useEffect(() => {
     void refreshBranding();

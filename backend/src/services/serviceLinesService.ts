@@ -26,10 +26,15 @@ function isPrivateOrLoopbackIp(rawIp: string): boolean {
     ip.startsWith('127.') ||
     ip.startsWith('10.') ||
     ip.startsWith('192.168.') ||
-    ip.startsWith('169.254.') ||
-    ip.startsWith('100.64.')
+    ip.startsWith('169.254.')
   ) {
     return true;
+  }
+  if (ip.startsWith('100.')) {
+    const secondOctet = parseInt(ip.split('.')[1] || '0', 10);
+    if (secondOctet >= 64 && secondOctet <= 127) {
+      return true;
+    }
   }
   if (ip.startsWith('172.')) {
     const secondOctet = parseInt(ip.split('.')[1] || '0', 10);
@@ -66,9 +71,9 @@ export class ServiceLinesService {
       'DecaTone loopback test active. Speak into the handset to test audio.'
     );
 
-    if (!this.loopbackSessions.has(deviceId)) return;
+    if (this.loopbackSessions.get(deviceId) !== session) return;
     await this.streamAudioBuffer(ws, introAudio, deviceId);
-    if (!this.loopbackSessions.has(deviceId)) return;
+    if (this.loopbackSessions.get(deviceId) !== session) return;
 
     session.intervalTimer = setInterval(() => {
       const now = Date.now();
@@ -196,7 +201,7 @@ export class ServiceLinesService {
     if (!phone) {
       summary = 'DecaTone 6 1 1 line diagnostics. Connected via browser WebPhone softphone. End to end encryption P 256 active.';
     } else {
-      const fw = phone.firmware_version || '1.3.0';
+      const fw = phone.firmware_version || '1.4.0';
       const rssi = liveTelemetry?.rssi ?? phone.rssi ?? -52;
       const bellHz = Number(phone.bell_frequency_hz ?? 20).toFixed(1);
       const pps = liveTelemetry?.pps ?? phone.last_pps;

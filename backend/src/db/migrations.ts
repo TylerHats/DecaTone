@@ -800,4 +800,25 @@ export async function runMigrations() {
     await execute('INSERT INTO schema_migrations (version) VALUES (15)');
     console.log('Migration 15 applied successfully.');
   }
+
+  if (currentVersion < 16) {
+    console.log('Running Migration 16: Enrollment Key Pinning, Indexed Device Tokens, Codec Preference & Hashed Reset Tokens...');
+    try {
+      await execute('ALTER TABLE pending_device_enrollments ADD COLUMN device_public_key TEXT');
+    } catch {}
+    try {
+      await execute("ALTER TABLE phones ADD COLUMN call_codec TEXT DEFAULT 'auto'");
+    } catch {}
+    try {
+      await execute(
+        'CREATE INDEX IF NOT EXISTS idx_phones_device_token_hash ON phones(device_token_hash) WHERE device_token_hash IS NOT NULL'
+      );
+    } catch {}
+    try {
+      await execute("DELETE FROM password_resets WHERE token NOT LIKE 'sha256:%'");
+    } catch {}
+
+    await execute('INSERT INTO schema_migrations (version) VALUES (16)');
+    console.log('Migration 16 applied successfully.');
+  }
 }

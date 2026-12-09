@@ -1,12 +1,13 @@
 services:
   decatone:
     image: tylerhats/decatone:latest
+    build: .
     container_name: decatone-app
     restart: unless-stopped
     ports:
       - "4000:4000"
       # Uncomment below to enable built-in Automatic Let's Encrypt (ACME HTTP-01) bare-metal/internet TLS:
-      # - "80:80"
+      # - "80:8080"
     environment:
       - PORT=4000
       - NODE_ENV=production
@@ -16,7 +17,7 @@ services:
       - TRUST_PROXY=${TRUST_PROXY:-}
       # Optional overrides: proxy | acme | local_ca
       - TLS_MODE=${TLS_MODE:-}
-      - ACME_HTTP_PORT=${ACME_HTTP_PORT:-80}
+      - ACME_HTTP_PORT=${ACME_HTTP_PORT:-8080}
       # Optional cookie Secure override ('true' | 'false'); auto-detected from req.secure by default
       - COOKIE_SECURE=${COOKIE_SECURE:-}
     volumes:

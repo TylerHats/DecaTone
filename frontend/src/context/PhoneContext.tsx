@@ -8,8 +8,14 @@ import React, {
   useRef
 } from 'react';
 import { useAuth } from './AuthContext';
-import { softphone, SoftphoneSecurityMode } from '../services/WebAudioSoftphone';
-import { hasRawKeyInMemory, isPrivateKeyUnlocked, wrapUserKeyForDevice } from '../services/e2eeCrypto';
+import { softphone, SoftphoneSecurityMode, TofuAlertInfo } from '../services/WebAudioSoftphone';
+import {
+  computePublicKeyFingerprint,
+  hasRawKeyInMemory,
+  isPrivateKeyUnlocked,
+  PublicKeyFingerprint,
+  wrapUserKeyForDevice
+} from '../services/e2eeCrypto';
 
 export interface PhoneDevice {
   id?: number;
@@ -42,6 +48,8 @@ export interface PhoneDevice {
   ipAddress?: string;
   lastSeen?: string;
   devicePublicKey?: string | null;
+  deviceKeyFingerprint?: PublicKeyFingerprint | null;
+  callCodec?: string;
   hasVmKey?: boolean;
 }
 
@@ -81,6 +89,10 @@ export interface PhoneContextType {
   calibrationProgress: CalibrationProgress | null;
   e2eeSafetyCode: string | null;
   e2eeSecurityMode: SoftphoneSecurityMode;
+  activeTofuAlert: TofuAlertInfo | null;
+  softphoneError: string | null;
+  acceptTofuKeyChange: (peerDeviceId?: string) => Promise<void>;
+  dismissSoftphoneError: () => void;
   loading: boolean;
   isWebPhoneModalOpen: boolean;
   setWebPhoneModalOpen: (open: boolean) => void;
@@ -88,7 +100,9 @@ export interface PhoneContextType {
   setWebPhoneInitialNumber: (num: string) => void;
   openWebPhoneWithNumber: (num: string) => void;
   phonesNeedingPasswordSync: boolean;
-  syncDeviceVmKeys: () => Promise<void>;
+  phonesNeedingVmKeySync: PhoneDevice[];
+  syncDeviceVmKeys: (targetDeviceId?: string) => Promise<void>;
+  authorizeDeviceVmKey: (deviceId: string) => Promise<boolean>;
   fetchPhones: () => Promise<void>;
   fetchSettings: () => Promise<void>;
   refreshPhone: () => Promise<void>;
@@ -132,6 +146,8 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [calibrationProgress, setCalibrationProgress] = useState<CalibrationProgress | null>(null);
   const [e2eeSafetyCode, setE2eeSafetyCode] = useState<string | null>(null);
   const [e2eeSecurityMode, setE2eeSecurityMode] = useState<SoftphoneSecurityMode>('none');
+  const [activeTofuAlert, setActiveTofuAlert] = useState<TofuAlertInfo | null>(null);
+  const [softphoneError, setSoftphoneError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [isWebPhoneModalOpen, setWebPhoneModalOpen] = useState(false);
   const [webPhoneInitialNumber, setWebPhoneInitialNumber] = useState('');
@@ -145,17 +161,21 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     phonesRef.current = phones;
   }, [phones]);
 
+  useEffect(() => {
+    syncedVmKeyDevicesRef.current.clear();
+  }, [userId]);
+
   const openWebPhoneWithNumber = useCallback((num: string) => {
     setWebPhoneInitialNumber(num);
     setWebPhoneModalOpen(true);
   }, []);
 
   const uploadWrappedVmKeyForDevice = useCallback(
-    async (deviceId: string, devicePublicKey?: string | null) => {
-      if (!userId || !deviceId || !devicePublicKey || !hasRawKeyInMemory()) return;
+    async (deviceId: string, devicePublicKey?: string | null): Promise<boolean> => {
+      if (!userId || !deviceId || !devicePublicKey || !hasRawKeyInMemory()) return false;
       try {
         const wrappedVmKey = await wrapUserKeyForDevice(devicePublicKey);
-        if (!wrappedVmKey) return;
+        if (!wrappedVmKey) return false;
         const res = await fetch(`/api/phone/${encodeURIComponent(deviceId)}/vm-key`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -164,9 +184,12 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
         if (res.ok) {
           syncedVmKeyDevicesRef.current.add(deviceId);
+          return true;
         }
+        return false;
       } catch (err) {
         console.warn('[PhoneContext] Failed to sync wrapped VM key for device:', err);
+        return false;
       }
     },
     [userId]
@@ -210,6 +233,8 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               ? Boolean(p.call_forwarding_enabled)
               : false,
           forwardToNumber: p.forwardToNumber ?? p.callForwardNumber ?? p.forward_to_number ?? '',
+          deviceKeyFingerprint: p.deviceKeyFingerprint ?? (p.devicePublicKey ? computePublicKeyFingerprint(p.devicePublicKey) : null),
+          callCodec: p.callCodec ?? p.call_codec ?? 'auto',
           hasVmKey: Boolean(p.hasVmKey ?? p.hasWrappedVmKey ?? p.wrapped_vm_key)
         }));
         setPhones(list);
@@ -228,24 +253,40 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [userId]);
 
-  const syncDeviceVmKeys = useCallback(async () => {
-    if (!userId || !hasRawKeyInMemory()) return;
-    for (const p of phonesRef.current) {
-      if (p.devicePublicKey && p.hasVmKey === false && !syncedVmKeyDevicesRef.current.has(p.deviceId)) {
-        await uploadWrappedVmKeyForDevice(p.deviceId, p.devicePublicKey);
+  const authorizeDeviceVmKey = useCallback(
+    async (deviceId: string): Promise<boolean> => {
+      if (!userId || !hasRawKeyInMemory()) return false;
+      const target = phonesRef.current.find((p) => p.deviceId === deviceId);
+      if (!target?.devicePublicKey) return false;
+      const ok = await uploadWrappedVmKeyForDevice(deviceId, target.devicePublicKey);
+      if (ok) {
+        await fetchPhones();
       }
-    }
-    await fetchPhones();
-  }, [userId, uploadWrappedVmKeyForDevice, fetchPhones]);
+      return ok;
+    },
+    [userId, uploadWrappedVmKeyForDevice, fetchPhones]
+  );
 
-  useEffect(() => {
-    if (!isVaultUnlocked || !userId || !hasRawKeyInMemory()) return;
-    for (const p of phones) {
-      if (p.devicePublicKey && p.hasVmKey === false && !syncedVmKeyDevicesRef.current.has(p.deviceId)) {
-        void uploadWrappedVmKeyForDevice(p.deviceId, p.devicePublicKey);
+  const syncDeviceVmKeys = useCallback(
+    async (targetDeviceId?: string) => {
+      if (!userId || !hasRawKeyInMemory()) return;
+      for (const p of phonesRef.current) {
+        if (targetDeviceId && p.deviceId !== targetDeviceId) continue;
+        if (p.devicePublicKey && p.hasVmKey === false && !syncedVmKeyDevicesRef.current.has(p.deviceId)) {
+          await uploadWrappedVmKeyForDevice(p.deviceId, p.devicePublicKey);
+        }
       }
-    }
-  }, [isVaultUnlocked, phones, userId, uploadWrappedVmKeyForDevice]);
+      await fetchPhones();
+    },
+    [userId, uploadWrappedVmKeyForDevice, fetchPhones]
+  );
+
+  const phonesNeedingVmKeySync = useMemo(() => {
+    if (!userId) return [];
+    return phones.filter(
+      (p) => Boolean(p.devicePublicKey) && p.hasVmKey === false && !syncedVmKeyDevicesRef.current.has(p.deviceId)
+    );
+  }, [userId, phones, isVaultUnlocked]);
 
   const phonesNeedingPasswordSync = useMemo(() => {
     if (!userId || hasRawKeyInMemory()) return false;
@@ -260,7 +301,14 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setE2eeSafetyCode(safetyCode);
         setE2eeSecurityMode(mode || (safetyCode ? 'e2ee_verified' : 'none'));
       },
+      onTofuAlert: (alert) => {
+        setActiveTofuAlert(alert);
+      },
+      onError: (err) => {
+        setSoftphoneError(err);
+      },
       onCallConnected: (info) => {
+        setSoftphoneError(null);
         setIncomingCall(null);
         setActiveCall((prev) => ({
           callId: info.callId || prev?.callId,
@@ -390,12 +438,42 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               isVoicemail: msg.state === 'voicemail' || Boolean(msg.isVoicemail),
               startedAt: prev?.state === msg.state && prev?.startedAt ? prev.startedAt : Date.now()
             }));
+          } else if (msg.type === 'e2ee_tofu_alert') {
+            const srcDev = String(msg.sourceDeviceId || msg.deviceId || '');
+            if (!srcDev || srcDev !== monitorDeviceIdRef.current) {
+              const oldWords = Array.isArray(msg.oldFingerprintWords)
+                ? msg.oldFingerprintWords.map(String).filter(Boolean)
+                : [];
+              const newWords = Array.isArray(msg.newFingerprintWords)
+                ? msg.newFingerprintWords.map(String).filter(Boolean)
+                : [];
+              let newFp: PublicKeyFingerprint | null = msg.identityPublicKey
+                ? computePublicKeyFingerprint(String(msg.identityPublicKey))
+                : null;
+              if (!newFp && newWords.length > 0) {
+                newFp = { hex: 'New Peer Key', words: newWords.join(' '), wordIndices: [0, 0] };
+              }
+              setActiveTofuAlert({
+                callId: String(msg.callId || ''),
+                peerDeviceId: String(msg.peerDeviceId || srcDev || 'peer'),
+                sourceDeviceId: srcDev || undefined,
+                oldFingerprint:
+                  oldWords.length > 0
+                    ? { hex: 'Pinned Key', words: oldWords.join(' '), wordIndices: [0, 0] }
+                    : null,
+                newFingerprint: newFp,
+                peerEphemeralPubKey: '',
+                peerIdentityPublicKey: msg.identityPublicKey ? String(msg.identityPublicKey) : ''
+              });
+            }
           } else if (msg.type === 'call_ended') {
             setActiveCall(null);
             setIncomingCall(null);
             setCurrentDialBuffer('');
             setE2eeSafetyCode(null);
             setE2eeSecurityMode('none');
+            setActiveTofuAlert(null);
+            setSoftphoneError(null);
             void fetchPhones();
           } else if (msg.type === 'voicemail_recording_started') {
             setIncomingCall(null);
@@ -413,12 +491,17 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         clearHeartbeat();
         if (monitorWsRef.current === ws) {
           monitorWsRef.current = null;
         }
-        if (!disposed) {
+        if (
+          !disposed &&
+          event.code !== 1008 &&
+          event.code !== 4001 &&
+          event.code !== 4003
+        ) {
           reconnectTimeout = setTimeout(connectWs, 3000);
         }
       };
@@ -543,16 +626,11 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         throw new Error(data.error || 'Failed to claim phone');
       }
 
-      const devPubKey = data.devicePublicKey || data.phone?.devicePublicKey;
-      const targetDevId = data.phone?.deviceId || data.deviceId || deviceId;
-      if (devPubKey && targetDevId && isPrivateKeyUnlocked()) {
-        await uploadWrappedVmKeyForDevice(targetDevId, devPubKey);
-      }
-
+      // Require explicit user fingerprint verification before uploading wrapped VM key
       await fetchPhones();
       return true;
     },
-    [userId, fetchPhones, uploadWrappedVmKeyForDevice]
+    [userId, fetchPhones]
   );
 
   const claimPhoneByCode = useCallback(
@@ -570,16 +648,11 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         throw new Error(data.error || 'Failed to claim phone');
       }
 
-      const devPubKey = data.devicePublicKey || data.phone?.devicePublicKey;
-      const targetDevId = data.phone?.deviceId || data.deviceId;
-      if (devPubKey && targetDevId && isPrivateKeyUnlocked()) {
-        await uploadWrappedVmKeyForDevice(targetDevId, devPubKey);
-      }
-
+      // Require explicit user fingerprint verification before uploading wrapped VM key
       await fetchPhones();
       return true;
     },
-    [userId, fetchPhones, uploadWrappedVmKeyForDevice]
+    [userId, fetchPhones]
   );
 
   const unclaimDevice = useCallback(
@@ -708,6 +781,34 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIncomingCall(null);
   }, []);
 
+  const acceptTofuKeyChange = useCallback(
+    async (peerDeviceId?: string) => {
+      if (softphone.getTofuAlert()) {
+        await softphone.acceptTofuKeyChange(peerDeviceId);
+      } else if (
+        activeTofuAlert &&
+        monitorWsRef.current &&
+        monitorWsRef.current.readyState === WebSocket.OPEN
+      ) {
+        monitorWsRef.current.send(
+          JSON.stringify({
+            type: 'e2ee_tofu_confirm_pin',
+            callId: activeTofuAlert.callId,
+            peerDeviceId: activeTofuAlert.peerDeviceId,
+            ...(activeTofuAlert.sourceDeviceId ? { targetDeviceId: activeTofuAlert.sourceDeviceId } : {}),
+            identityPublicKey: activeTofuAlert.peerIdentityPublicKey
+          })
+        );
+        setActiveTofuAlert(null);
+      }
+    },
+    [activeTofuAlert]
+  );
+
+  const dismissSoftphoneError = useCallback(() => {
+    setSoftphoneError(null);
+  }, []);
+
   const value = useMemo<PhoneContextType>(
     () => ({
       phone,
@@ -720,6 +821,10 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       calibrationProgress,
       e2eeSafetyCode,
       e2eeSecurityMode,
+      activeTofuAlert,
+      softphoneError,
+      acceptTofuKeyChange,
+      dismissSoftphoneError,
       loading,
       isWebPhoneModalOpen,
       setWebPhoneModalOpen,
@@ -727,7 +832,9 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setWebPhoneInitialNumber,
       openWebPhoneWithNumber,
       phonesNeedingPasswordSync,
+      phonesNeedingVmKeySync,
       syncDeviceVmKeys,
+      authorizeDeviceVmKey,
       fetchPhones,
       fetchSettings: fetchPhones,
       refreshPhone: fetchPhones,
@@ -759,12 +866,18 @@ export const PhoneProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       calibrationProgress,
       e2eeSafetyCode,
       e2eeSecurityMode,
+      activeTofuAlert,
+      softphoneError,
+      acceptTofuKeyChange,
+      dismissSoftphoneError,
       loading,
       isWebPhoneModalOpen,
       webPhoneInitialNumber,
       openWebPhoneWithNumber,
       phonesNeedingPasswordSync,
+      phonesNeedingVmKeySync,
       syncDeviceVmKeys,
+      authorizeDeviceVmKey,
       fetchPhones,
       selectPhone,
       updateSettings,

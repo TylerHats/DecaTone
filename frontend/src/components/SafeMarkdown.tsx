@@ -29,7 +29,7 @@ DecaTone builds upon the following open-source libraries, runtimes, and communit
 
 function renderInlineNodes(text: string, keyPrefix: string): React.ReactNode[] {
   // Tokenize **bold**, `code`, and [label](https://...) links safely without dangerouslySetInnerHTML
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/|\/)[^)\s]+\))/g;
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/|\/(?!\/))[^)\s]+\))/g;
   const parts = text.split(pattern);
   const nodes: React.ReactNode[] = [];
 
@@ -65,7 +65,7 @@ function renderInlineNodes(text: string, keyPrefix: string): React.ReactNode[] {
       return;
     }
 
-    const linkMatch = part.match(/^\[([^\]]+)\]\(((?:https?:\/\/|\/)[^)\s]+)\)$/);
+    const linkMatch = part.match(/^\[([^\]]+)\]\(((?:https?:\/\/|\/(?!\/))[^)\s]+)\)$/);
     if (linkMatch) {
       const [, label, href] = linkMatch;
       const isExternal = href.startsWith('http://') || href.startsWith('https://');

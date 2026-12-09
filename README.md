@@ -3,7 +3,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="DecaTone Logo" width="180" style="border-radius: 20px; box-shadow: 0 0 25px rgba(14, 165, 233, 0.4);" />
 
-  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.3.0)</h3>
+  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.0)</h3>
 
   [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
   [![Docker Image](https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fdecatone-blue?logo=docker)](https://hub.docker.com/r/tylerhats/decatone)
@@ -26,51 +26,51 @@
 
 ## ☎️ Overview
 
-**DecaTone** is an open-source, self-hosted private telephony switchboard and embedded hardware platform designed to revive vintage rotary telephones (Western Electric 500/2500/302, Automatic Electric AE40/AE50, British GPO 706/746, Kellogg, and European rotary phones). Powered by a **Hosyond ESP32-S3** (8MB Octal PSRAM / 16MB Flash), DecaTone combines authentic mechanical pulse dialing and bipolar H-bridge twin-gong bell ringing with **ECDSA-verified End-to-End Encrypted (E2EE) voice calls**, **Zero-Access encrypted voicemails**, **dual local offline neural TTS**, **4-slot party-line group calling**, **unified TLS (reverse proxy, ACME Let's Encrypt, and Private LAN CA)**, **SHA-256 verified OTA firmware updates**, and a retro-futuristic web switchboard.
+**DecaTone** is an open-source, self-hosted private telephony switchboard and embedded hardware platform designed to revive vintage rotary telephones (Western Electric 500/2500/302, Automatic Electric AE40/AE50, British GPO 706/746, Kellogg, and European rotary phones). Powered by a **Hosyond ESP32-S3** (8MB Octal PSRAM / 16MB Flash), DecaTone combines authentic mechanical pulse dialing and `esp_timer`-driven bipolar H-bridge twin-gong bell ringing with **ECDSA-verified End-to-End Encrypted (E2EE) voice calls** (supporting `PCM16`, `IMA-ADPCM`, and browser `Opus` with per-sender sliding Anti-Replay Windows, Spoken Safety Codes, and TOFU Key Pinning), **Zero-Access chunked DTVM2 encrypted voicemails** (supporting full 5-minute handsets beyond 2 MB PSRAM), **dual local offline neural TTS**, **5-slot dynamic party-line conference mixing**, **unified TLS (reverse proxy, ACME Let's Encrypt, and Private LAN CA)**, **ECDSA P-256 + SHA-256 signed OTA firmware updates**, and a retro-futuristic web switchboard.
 
 ---
 
 ## 🔐 End-to-End Encryption & Security Architecture
 
 ### 1. Real-Time Call E2EE (`ECDH P-256 + ECDSA + HKDF-SHA256 + AES-256-GCM`)
-- **Zero Plaintext Relay**: Peer-to-peer and multi-party conference calls are encrypted end-to-end between ESP32-S3 hardware handsets (`mbedTLS`) and browser WebPhones (`WebCrypto` / `@noble/*`). The Node.js switchboard routes binary `[0x01]` and multi-party `[0x04][senderSlot]` ciphertext frames without ever possessing call media keys.
-- **ECDSA Identity-Signed Ephemeral Keys & Safety Words**: Every session generates fresh ephemeral `secp256r1` (`P-256`) keypairs signed with the device's or user's persistent P-256 identity key (`decatone-e2ee-v1`), verified by peers against switchboard-pinned keys, and paired with **2-word ZRTP-style Safety Words** to confirm authenticity.
-- **Multi-Party Key Rotation & 4-Slot Ring**: Supports automatic Key Leader handover (`e2ee_leader_changed`) with a 4-slot `keyId` ring buffer and out-of-band `[0x04][senderSlot]` per-participant mixing. Outbound mic frames use a per-session random 4-byte salt and monotonic 64-bit packet counter, suppressing audio until E2EE key agreement completes.
+- **Zero Plaintext Relay**: Peer-to-peer and multi-party conference calls are encrypted end-to-end between ESP32-S3 hardware handsets (`mbedTLS`) and browser WebPhones (`WebCrypto` / `@noble/*`). The Node.js switchboard routes codec-tagged (`[0x05]` / `[0x06]`) and legacy (`[0x01]` / `[0x04]`) ciphertext frames without ever possessing call media keys.
+- **ECDSA Identity Verification, Spoken Safety Words & TOFU Key Pinning**: Every session generates fresh ephemeral `secp256r1` (`P-256`) keypairs signed with each endpoint's persistent P-256 identity key (`decatone-e2ee-v1`). Both WebPhones and ESP32-S3 handsets enforce signature verification, reject `legacyUnsigned` downgrade attempts on pinned peers, withhold media keys on mismatch or unconfirmed identity key changes, pin peer identity keys across calls (`dt_tofu` LRU on NVS), and support **2-word ZRTP Safety Codes** (dial `5`) and **TOFU confirmation** (dial `9` or accept in the Web UI).
+- **Bandwidth-Saving Codecs & Anti-Replay Windows**: Supports optional **IMA-ADPCM** (4x savings on ESP32-S3 + Web) and **WebCodecs Opus** (browser-to-browser) negotiated per call, protected by per-sender 64-frame sliding **Anti-Replay Windows** keyed by `(keyId, senderSalt4)`, atomic post-auth window updates, and automatic Key Leader handover (`e2ee_leader_changed`).
 
-### 2. Zero-Access Encrypted Voicemail & Recovery Keys
-- **Encrypted at Rest**: Recorded voicemails are immediately sealed to the recipient's `P-256` public key using ephemeral ECIES (`HKDF-SHA256` + `AES-256-GCM`) before touching disk (`*.enc`). The server never stores user plaintext private keys.
-- **Chunked `[0x03]` Handset & Web Playback (`Dial 0`)**: Dialing `0` streams chunked binary `[0x03]` encrypted voicemail payloads to the ESP32-S3 (assembled in Octal PSRAM) or browser `AudioWorklet` Softphone for client-side decryption and playback confirmation (`voicemail_playback_done`).
-- **Account Recovery Keys**: Users receive a Crockford Base32 **Account Recovery Key** during onboarding so voicemail access can be restored cleanly across password resets without key rotation loss.
+### 2. Zero-Access Streaming Voicemail & Explicit Fingerprint Authorization
+- **Chunked DTVM2 Encrypted Storage & Binary HTTP Streaming**: Recorded voicemails are sealed to the recipient's `P-256` public key using ephemeral ECIES (`HKDF-SHA256` + `AES-256-GCM`, DTVM2 chunked format) before touching disk (`*.enc`). Web browsers stream raw ciphertext bytes cleanly via `GET /api/voicemail/:id/encrypted` (`application/octet-stream`).
+- **5-Minute Handset Streaming (`Dial 0`)**: Dialing `0` streams DTVM2 `[0x03]` chunks (`flags & 0x02`) over WebSocket with `voicemail_chunk_ack` flow-control backpressure into bounded PSRAM rings so ESP32-S3 handsets can play full 5-minute voicemails well beyond the 2 MB PSRAM cap.
+- **Fingerprint-Verified Device Key Sync & Recovery Keys**: Paired handsets require explicit user verification of their spoken 2-word / hex identity key fingerprint before the browser wraps and uploads Zero-Access voicemail decryption access. Users receive a Crockford Base32 **Account Recovery Key** during onboarding to preserve voicemail access across password resets.
 
-### 3. Cookie Auth, Non-Extractable Browser Vaults & Hardware Trust
-- **HttpOnly Cookie Sessions**: Web UI REST and WebSocket connections authenticate exclusively via `HttpOnly` cookies (zero `localStorage` tokens or `sessionStorage` private keys).
-- **Non-Extractable WebCrypto IndexedDB Vault**: Over HTTPS/`localhost`, user identity keys live inside `decatone_vault_db` as non-extractable `CryptoKey` objects (with an explicit `@noble/*` RAM-only fallback banner on plain HTTP LAN setups).
-- **Verified WSS, Pinning & Resilient NVS**: Each ESP32-S3 generates a permanent `P-256` NVS identity keypair (`dev_priv` / `dev_pub`), verifies TLS servers via Mozilla CA roots plus optional Local Root CA pinning, checks mandatory 64-char SHA-256 checksums on OTA firmware, and supports a **5-second `BOOT` (`GPIO 0`) factory reset** while preserving Wi-Fi across router outages.
+### 3. Cookie Auth, Hardware Proof-of-Possession & Verified TLS/OTA
+- **Hardened HttpOnly Auth & Non-Extractable Vaults**: REST and `/ws/phone` connections authenticate strictly via `HttpOnly` cookies (zero `localStorage` tokens), pair-gated WebSocket switchboard commands, Host-header poisoning protection, SHA-256 hashed password-reset tokens, and non-extractable WebCrypto `CryptoKey` storage in `decatone_vault_db` over HTTPS/`localhost` (with `@noble/*` RAM fallback on plain HTTP LANs).
+- **Hardware PoP & Zero `setInsecure()` TLS**: Each ESP32-S3 generates a permanent `P-256` NVS identity keypair (`dev_priv` / `dev_pub`), proves possession via ECDSA `register_challenge` before registering unpaired, connects using Mozilla CA roots plus explicit **Local Root CA PEM** configured in the Setup Portal (multi-page NVS blob, no silent CA auto-pinning), and protects its captive portal with a **per-device 10-character WPA2 password** printed to USB Serial.
+- **ECDSA P-256 Signed OTA & Safe Reset**: Production firmware updates (`OTA_ALLOW_UNSIGNED_DEV=0`) require `https://`, valid **ECDSA P-256** signatures (`ota_pub_b64` / `OTA_SIGNING_PUBKEY_B64`), same-origin verification, and 64-char SHA-256 checksums on a dedicated 16 KB FreeRTOS OTA task, plus a **5-second `BOOT` (`GPIO 0`) factory reset**.
 
 ---
 
 ## 🌟 Key Features
 
 ### 🔌 Antique Telephone Revival, H-Bridge Ringer & Core-1 DSP Audio
-- **Continuous DMA Audio & 4-Slot Conference Mixer**: `audio_manager` captures handset audio via ESP-IDF v4.4 **32 kHz continuous ADC DMA** (`2:1` boxcar decimated to 16 kHz) and mixes up to 4 simultaneous `[0x04]` inbound conference streams alongside real-time handset sidetone, -18 dBFS RMS leveling, outbound mic AGC, vintage carbon-mic filters, and local synthesis of 12 Bell System progress tones.
-- **IRAM-Safe Rotary Pulse Decoding**: Spinlock-protected IRAM ISRs (`esp_timer_get_time()` + `gpio_get_level()`) decode 1–10 mechanical pulses (`1`–`9`, `0`) with 320ms antique-governor support, bounce rejection (`>10` pulses ignored), 30ms stable hook debouncing, and accurate full-cycle break/make ratio & PPS telemetry.
-- **3.3V Logic-Level DRV8871 H-Bridge AC Bell Driver**: Complementary outputs on **GPIO 7 (`IN1`)** and **GPIO 15 (`IN2`)** drive polarized twin-gong mechanical bells (`16.6Hz–50Hz`, `20Hz` default) with customizable cadences (`traditional`, `double_ring`, `short_short_long`, `continuous`, custom) and acoustic mic RMS resonance sweep calibration.
+- **Continuous DMA Audio & 5-Slot Dynamic Conference Mixer**: `audio_manager` captures handset audio via ESP-IDF **32 kHz continuous ADC DMA** (`2:1` boxcar decimated to 16 kHz) with **lock-free generation-fenced SPSC ring buffers** and a **5-slot dynamic conference mixer** (`slot 0` + 4 dynamic `[0x04]` / `[0x06]` inbound streams) alongside sidetone, `-18 dBFS` RMS leveling, outbound mic AGC, vintage carbon-mic filters, and local wavetable synthesis of 12 Bell System progress tones.
+- **Microsecond IRAM Rotary Pulse Decoding**: Spinlock-protected IRAM ISRs (`esp_timer_get_time()` + `gpio_get_level()`) decode 1–10 mechanical pulses (`1`–`9`, `0`) at microsecond resolution without 64-bit ISR division, supporting 320ms antique-governor timing, bounce rejection (`>10` pulses ignored), 30ms stable hook debouncing, and accurate full-cycle break/make ratio & PPS telemetry.
+- **`esp_timer` DRV8871 H-Bridge AC Bell Driver**: Hardware-timed `esp_timer` periodic callbacks drive complementary break-before-make outputs on **GPIO 7 (`IN1`)** and **GPIO 15 (`IN2`)** to ring polarized twin-gong mechanical bells (`10Hz–60Hz`, `20Hz` default) with customizable cadences (`traditional`, `double_ring`, `short_short_long`, `continuous`, custom) and acoustic mic RMS resonance sweep calibration.
 - **Intelligent Power Scaling**: Automatic CPU frequency scaling (`80MHz` on-hook idle → `240MHz` active telephony) and Wi-Fi modem sleep minimize standby heat.
 
 ### 🗣️ Dual Local Offline Neural TTS Engine (Piper & Optional Kokoro)
-- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-slim` glibc) runtime with `ffmpeg` and `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG / Klatt Formant** — with zero cloud API keys or external voice data leakage.
+- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-slim` glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
 - **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend with Web-UI-configurable `trust_proxy` (`false` by default) for Nginx Proxy Manager, Caddy, or Traefik termination.
-- **Automatic Let's Encrypt (`acme` mode)**: Built-in ACME HTTP-01 certificate issuance, scheduled renewal, and live HTTPS certificate hot-reload for bare-metal / direct internet hosts.
-- **Private LAN Root CA (`local_ca` mode)**: Built-in local X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, and automatic ESP32-S3 CA pinning.
+- **Automatic Let's Encrypt (`acme` mode)**: Built-in ACME HTTP-01 challenge responder (running on non-root port `8080` with `cap_net_bind_service` set at build time), automated certificate renewal, and live HTTPS certificate hot-reload for bare-metal / direct internet hosts.
+- **Private LAN Root CA (`local_ca` mode)**: Built-in internal X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, positive 63-bit serials, 365-day leaf certificates, and explicit ESP32-S3 Setup Portal CA pinning.
 
 ### 👥 Multi-Phone Accounts, Composite Area Codes & Party-Line Auto-Join
-- **Multiple Telephones per Account & Composite Area Codes**: Link multiple physical rotary phones to one extension with per-device labels and ring toggles (`ring_enabled`), with composite `(area_code, phone_number)` routing support.
-- **Party-Line Auto-Join & Browser `AudioWorklet` Softphone**: Lifting any handset on your account during an active call automatically joins as an E2EE conference, alongside an `AudioWorklet`-powered WebPhone softphone (plus interactive click/keyboard/drag Bell 500 rotary dial and `WEB-MON-*` monitor-only tabs).
+- **Multiple Telephones per Account & Composite Area Codes**: Link multiple physical rotary phones to one extension with per-device labels and ring toggles (`ring_enabled`), with composite `(area_code, phone_number)` routing support across up to 15-digit dial plans.
+- **Party-Line Auto-Join & Browser `AudioWorklet` Softphone**: Lifting any handset on your account during an active call automatically joins as an E2EE conference, alongside an `AudioWorklet`-powered WebPhone softphone (supporting `PCM16`, `IMA-ADPCM`, and `Opus`, plus interactive click/keyboard/drag Bell 500 rotary dial and `WEB-MON-*` monitor-only tabs).
 
 ### 📻 Authentic Telephony Service Lines & In-Call Controls
-- **`0`**: Interactive zero-access encrypted voicemail inbox (`1` replay, `3` next, `7` delete, `9` keep).
+- **`0`**: Interactive zero-access DTVM2 streaming voicemail inbox (`1` replay, `3` next, `7` delete, `9` keep).
 - **`00`**: Household intercom across all paired handsets on your account.
 - **`0 + [Ext]`**: Leave a direct-to-voicemail memo without ringing the recipient.
 - **`069`**: Automatic last number redial.
@@ -83,7 +83,7 @@
 - **`611`**: Spoken hardware & line diagnostics (Wi-Fi RSSI, firmware version, PPS/break ratio, bell Hz, heap/PSRAM).
 - **`711`**: Automated local weather hotline (Open-Meteo + configured location).
 - **`900`–`909`**: Configurable Home Assistant MQTT rotary automation triggers.
-- **In-Call Rotary Actions**: Dial `2` for hardware mic mute/unmute, `3 + [Ext]` to invite another party into E2EE conference, `8` to park/unpark with comfort chime, or tap the cradle (`80ms–500ms`) for Hook-Flash / Call Waiting swap.
+- **In-Call Rotary Actions**: Dial `2` for hardware mic mute/unmute, `3 + [Ext]` to invite another party into E2EE conference, `5` to hear spoken 2-word E2EE Safety Code verification, `8` to park/unpark with comfort chime, `9` to trust a changed peer TOFU identity key, or tap the cradle (`80ms–500ms`) for Hook-Flash / Call Waiting swap.
 
 ---
 
@@ -103,11 +103,11 @@ flowchart TB
     end
 
     subgraph DecaTone Hardened Docker Container
-        ESP <-->|"WSS (Mozilla/Local CA): Signaling & [0x01]/[0x04] Audio"| Server["Node.js 22 / TS Switchboard"]
+        ESP <-->|"WSS (Mozilla/Local CA): Signaling & E2EE Codec Frames"| Server["Node.js 22 / TS Switchboard"]
         Server <--> DB[("decatone.db SQLite WAL")]
         Server <--> TLS["Unified TLS Manager (Proxy / ACME / Local CA)"]
-        Server <--> TTS["Local Piper & Kokoro ONNX TTS + FFmpeg"]
-        Server <--> OTAService["SHA-256 Verified OTA Engine"]
+        Server <--> TTS["Local Piper & Kokoro ONNX TTS + eSpeak-NG"]
+        Server <--> OTAService["ECDSA P-256 + SHA-256 Signed OTA Engine"]
         Server <--> BackupEngine["WAL Backup & Safe Restore Daemon"]
         Server <--> MQTT["Home Assistant MQTT Broker"]
     end
@@ -155,7 +155,7 @@ cd DecaTone
 ```
 
 Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-slim`):
-- **`tylerhats/decatone:1.3.0`** (Pinned Release)
+- **`tylerhats/decatone:1.4.0`** (Pinned Release)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 
 ### 2. Initial Setup Wizard & Unified TLS
@@ -171,9 +171,9 @@ cd firmware
 pio run --target upload
 ```
 
-1. On first boot (or after holding `BOOT` for 5 seconds), connect to Wi-Fi SSID **`DecaTone-Setup-XXXX`** using WPA2 password **`decatone`**.
-2. Browse to `http://192.168.4.1`, configure your Wi-Fi SSID, password, DecaTone Server URL, optional Local Root CA PEM (for `local_ca` LAN HTTPS deployments), and telephone chassis profile, then click **Save & Provision Hardware**.
-3. Lift the rotary handset once connected to hear your spoken **`TONE-XXXX`** pairing code and claim the phone in the DecaTone web portal.
+1. On first boot (or after holding `BOOT` for 5 seconds), connect to Wi-Fi SSID **`DecaTone-Setup-XXXX`** using the **per-device 10-character WPA2 password printed to the USB Serial console**.
+2. Browse to `http://192.168.4.1`, configure your Wi-Fi SSID, password, DecaTone Server URL (bare hostnames default to `https://`), optional **Local Root CA PEM** (`decatone-local-ca.crt` for `local_ca` LAN HTTPS deployments), optional **OTA Signing Public Key** (`ota_pub_b64` from Admin Center), and telephone chassis profile, then click **Save & Provision Hardware**.
+3. Lift the rotary handset once connected to hear your spoken **`TONE-XXXX`** pairing code and device verification words, claim the phone in the DecaTone web portal, and confirm the matching fingerprint words to authorize Zero-Access Dial-0 voicemail decryption.
 
 ---
 

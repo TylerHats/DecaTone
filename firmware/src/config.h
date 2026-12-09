@@ -4,9 +4,19 @@
 // =============================================================================
 // DecaTone Firmware & Storage Configuration
 // =============================================================================
-#define FIRMWARE_VERSION        "1.3.0"
+#define FIRMWARE_VERSION        "1.4.0"
 #define NVS_NAMESPACE           "decatone"
 #define AP_SETUP_PASSWORD       "decatone"
+
+// ECDSA P-256 uncompressed public key (65B base64) used to verify OTA updates
+#ifndef OTA_SIGNING_PUBKEY_B64
+#define OTA_SIGNING_PUBKEY_B64  ""
+#endif
+
+// Must remain 0 in production; set 1 only for unsigned local bench flashing
+#ifndef OTA_ALLOW_UNSIGNED_DEV
+#define OTA_ALLOW_UNSIGNED_DEV  0
+#endif
 
 // =============================================================================
 // DecaTone ESP32-S3 Pin Configuration (Hosyond ESP32-S3-WROOM-1)

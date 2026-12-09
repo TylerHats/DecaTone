@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 
 export interface EncryptedPayload {
   ciphertext: Buffer;
@@ -51,6 +52,11 @@ export class VoicemailCryptoService {
   public static readonly PBKDF2_ITERATIONS = 150000;
   public static readonly VM_ECIES_SALT = 'decatone-vm-ecies-v1';
   public static readonly VM_ECIES_INFO = 'voicemail-aes256gcm';
+  public static readonly VM_ECIES_V2_SALT = 'decatone-vm-ecies-v2';
+  public static readonly VM_ECIES_V2_INFO = 'voicemail-chunked-aes256gcm';
+  public static readonly VM_CHUNKED_MAGIC = Buffer.from('DTVM2', 'ascii');
+  public static readonly VM_CHUNKED_HEADER_BYTES = 16;
+  public static readonly VM_CHUNKED_DEFAULT_CHUNK_SIZE = 16384;
   public static readonly DEV_WRAP_SALT = 'decatone-dev-wrap-v1';
   public static readonly DEV_WRAP_INFO = 'device-vm-key';
 
@@ -188,9 +194,215 @@ export class VoicemailCryptoService {
     }
   }
 
+  public static deriveChunkIv12(baseIv12: Buffer, chunkIndex: number): Buffer {
+    const out = Buffer.from(baseIv12);
+    const prev = out.readUInt32BE(8);
+    out.writeUInt32BE((prev ^ (chunkIndex >>> 0)) >>> 0, 8);
+    return out;
+  }
+
+  public static buildChunkAad5(chunkIndex: number, isLast: boolean): Buffer {
+    const aad = Buffer.allocUnsafe(5);
+    aad.writeUInt32BE(chunkIndex >>> 0, 0);
+    aad[4] = isLast ? 1 : 0;
+    return aad;
+  }
+
+  public static isChunkedVoicemailBuffer(buf: Buffer): boolean {
+    return !!buf && buf.length >= this.VM_CHUNKED_HEADER_BYTES && buf.subarray(0, 5).equals(this.VM_CHUNKED_MAGIC);
+  }
+
+  public static parseChunkedHeader(hdr16: Buffer): {
+    flags: number;
+    chunkSize: number;
+    totalChunks: number;
+    totalPlainBytes: number;
+  } | null {
+    if (!this.isChunkedVoicemailBuffer(hdr16)) return null;
+    const flags = hdr16[5];
+    const chunkSize = hdr16.readUInt16BE(6);
+    const totalChunks = hdr16.readUInt32BE(8);
+    const totalPlainBytes = hdr16.readUInt32BE(12);
+    if (chunkSize === 0 || totalChunks === 0) return null;
+    return { flags, chunkSize, totalChunks, totalPlainBytes };
+  }
+
   /**
-   * Decrypts an ECIES-sealed voicemail using the recipient's 32-byte private scalar or 96-byte bundle.
-   * Used by client/simulator/test verification.
+   * Chunked Zero-Access Voicemail ECIES Sealing (DTVM2):
+   * Encrypts wavBuffer in independent 16 KB chunks using a single ECDH P-256 + HKDF-SHA256
+   * master key, per-chunk XORed IV, and 5-byte AAD [chunkIdx(4B) || isLast(1B)] to prevent
+   * reordering, truncation, or replay. Zeroes plaintext wavBuffer and secrets in RAM immediately.
+   */
+  public static sealAudioChunkedForRecipient(
+    wavBuffer: Buffer,
+    recipientPublicKeyBase64: string,
+    chunkSize = this.VM_CHUNKED_DEFAULT_CHUNK_SIZE
+  ): SealedVoicemailPayload & { format: 'chunked-v2'; totalChunks: number; chunkSize: number } {
+    const recipientPub = Buffer.from(recipientPublicKeyBase64, 'base64');
+    if (recipientPub.length !== 65 || recipientPub[0] !== 0x04) {
+      throw new Error('Invalid recipient P-256 uncompressed public key');
+    }
+    if (!wavBuffer || wavBuffer.length === 0) {
+      throw new Error('Cannot seal empty voicemail audio buffer');
+    }
+
+    const effectiveChunkSize = Math.max(1024, Math.min(65535, Math.floor(chunkSize)));
+    const eph = crypto.createECDH('prime256v1');
+    const ephPub65 = eph.generateKeys();
+    const rawSecret = eph.computeSecret(recipientPub);
+    const sharedSecret = padTo32Bytes(rawSecret);
+    rawSecret.fill(0);
+
+    const derivedAb = crypto.hkdfSync(
+      'sha256',
+      sharedSecret,
+      Buffer.from(this.VM_ECIES_V2_SALT, 'utf8'),
+      Buffer.from(this.VM_ECIES_V2_INFO, 'utf8'),
+      32
+    );
+    const masterKey = Buffer.from(derivedAb);
+    const baseIv12 = crypto.randomBytes(12);
+
+    try {
+      const totalPlainBytes = wavBuffer.length;
+      const totalChunks = Math.ceil(totalPlainBytes / effectiveChunkSize);
+
+      const header = Buffer.allocUnsafe(this.VM_CHUNKED_HEADER_BYTES);
+      this.VM_CHUNKED_MAGIC.copy(header, 0);
+      header[5] = 0x00;
+      header.writeUInt16BE(effectiveChunkSize, 6);
+      header.writeUInt32BE(totalChunks >>> 0, 8);
+      header.writeUInt32BE(totalPlainBytes >>> 0, 12);
+
+      const parts: Buffer[] = [header];
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * effectiveChunkSize;
+        const end = Math.min(totalPlainBytes, start + effectiveChunkSize);
+        const slice = wavBuffer.subarray(start, end);
+        const isLast = i === totalChunks - 1;
+
+        const chunkIv = this.deriveChunkIv12(baseIv12, i);
+        const aad = this.buildChunkAad5(i, isLast);
+        const cipher = crypto.createCipheriv('aes-256-gcm', masterKey, chunkIv);
+        cipher.setAAD(aad);
+        const ct = Buffer.concat([cipher.update(slice), cipher.final()]);
+        const tag16 = cipher.getAuthTag();
+
+        const recHdr = Buffer.allocUnsafe(4);
+        recHdr.writeUInt32BE(ct.length >>> 0, 0);
+        parts.push(recHdr, tag16, ct);
+      }
+
+      try {
+        const ephPriv = eph.getPrivateKey();
+        ephPriv.fill(0);
+      } catch {}
+
+      return {
+        ciphertext: Buffer.concat(parts),
+        iv: baseIv12.toString('hex'),
+        tag: 'chunked-v2',
+        ephemeralPublicKey: ephPub65.toString('base64'),
+        format: 'chunked-v2',
+        totalChunks,
+        chunkSize: effectiveChunkSize
+      };
+    } finally {
+      sharedSecret.fill(0);
+      masterKey.fill(0);
+      wavBuffer.fill(0);
+    }
+  }
+
+  /**
+   * Decrypts a DTVM2 chunked ECIES voicemail payload and verifies strict chunk ordering and finalization.
+   */
+  public static openSealedAudioChunked(
+    fileBuf: Buffer,
+    baseIvHex: string,
+    ephemeralPublicKeyBase64: string,
+    recipientPrivateKeyOrBundle: Buffer
+  ): Buffer {
+    const hdr = this.parseChunkedHeader(fileBuf);
+    if (!hdr) {
+      throw new Error('Invalid DTVM2 chunked voicemail header');
+    }
+
+    const privScalar =
+      recipientPrivateKeyOrBundle.length === 96
+        ? recipientPrivateKeyOrBundle.subarray(0, 32)
+        : recipientPrivateKeyOrBundle;
+
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.setPrivateKey(privScalar);
+
+    const ephPub = Buffer.from(ephemeralPublicKeyBase64, 'base64');
+    const rawSecret = ecdh.computeSecret(ephPub);
+    const sharedSecret = padTo32Bytes(rawSecret);
+    rawSecret.fill(0);
+
+    const derivedAb = crypto.hkdfSync(
+      'sha256',
+      sharedSecret,
+      Buffer.from(this.VM_ECIES_V2_SALT, 'utf8'),
+      Buffer.from(this.VM_ECIES_V2_INFO, 'utf8'),
+      32
+    );
+    const masterKey = Buffer.from(derivedAb);
+
+    try {
+      const baseIv12 = Buffer.from(baseIvHex, 'hex');
+      if (baseIv12.length !== 12) {
+        throw new Error('Invalid base IV length');
+      }
+
+      let offset = this.VM_CHUNKED_HEADER_BYTES;
+      const plainChunks: Buffer[] = [];
+      let decodedTotal = 0;
+
+      for (let i = 0; i < hdr.totalChunks; i++) {
+        if (offset + 20 > fileBuf.length) {
+          throw new Error(`Truncated chunk ${i} header in DTVM2 voicemail`);
+        }
+        const cipherLen = fileBuf.readUInt32BE(offset);
+        offset += 4;
+        if (cipherLen === 0 || offset + 16 + cipherLen > fileBuf.length) {
+          throw new Error(`Invalid or truncated chunk ${i} payload in DTVM2 voicemail`);
+        }
+        const tag16 = fileBuf.subarray(offset, offset + 16);
+        offset += 16;
+        const ct = fileBuf.subarray(offset, offset + cipherLen);
+        offset += cipherLen;
+
+        const isLast = i === hdr.totalChunks - 1;
+        const chunkIv = this.deriveChunkIv12(baseIv12, i);
+        const aad = this.buildChunkAad5(i, isLast);
+
+        const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, chunkIv);
+        decipher.setAAD(aad);
+        decipher.setAuthTag(tag16);
+        const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
+        decodedTotal += plain.length;
+        plainChunks.push(plain);
+      }
+
+      if (offset !== fileBuf.length) {
+        throw new Error('Trailing unauthenticated bytes detected in DTVM2 voicemail');
+      }
+      if (decodedTotal !== hdr.totalPlainBytes) {
+        throw new Error('Decoded DTVM2 voicemail byte count mismatch');
+      }
+
+      return Buffer.concat(plainChunks);
+    } finally {
+      sharedSecret.fill(0);
+      masterKey.fill(0);
+    }
+  }
+
+  /**
+   * Decrypts an ECIES-sealed voicemail (auto-detecting DTVM2 chunked vs legacy v1 single-blob)
+   * using the recipient's 32-byte private scalar or 96-byte bundle.
    */
   public static openSealedAudio(
     ciphertext: Buffer,
@@ -199,6 +411,10 @@ export class VoicemailCryptoService {
     ephemeralPublicKeyBase64: string,
     recipientPrivateKeyOrBundle: Buffer
   ): Buffer {
+    if (tagHex === 'chunked-v2' || this.isChunkedVoicemailBuffer(ciphertext)) {
+      return this.openSealedAudioChunked(ciphertext, ivHex, ephemeralPublicKeyBase64, recipientPrivateKeyOrBundle);
+    }
+
     const privScalar =
       recipientPrivateKeyOrBundle.length === 96
         ? recipientPrivateKeyOrBundle.subarray(0, 32)
@@ -392,6 +608,86 @@ export class VoicemailCryptoService {
   }
 
   /**
+   * Validates WAV greeting structure & bounded duration (<= 120s, 8–96kHz, 1–2ch) to prevent DoS during resampling.
+   */
+  public static async validateWavGreetingFile(filePath: string): Promise<{ valid: boolean; reason?: string }> {
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile() || stat.size < 44) {
+      return { valid: false, reason: 'File is too small to contain a valid WAV audio header' };
+    }
+    const maxScan = Math.min(stat.size, 65536);
+    const hdrBuf = Buffer.alloc(maxScan);
+    const fh = await fs.promises.open(filePath, 'r');
+    try {
+      await fh.read(hdrBuf, 0, maxScan, 0);
+    } finally {
+      await fh.close();
+    }
+
+    if (!this.isValidWavHeader(hdrBuf)) {
+      return { valid: false, reason: 'Uploaded file is not a valid RIFF WAVE (.wav) audio file' };
+    }
+
+    let foundFmt = false;
+    let audioFormat = 0;
+    let numChannels = 0;
+    let sampleRate = 0;
+    let bitsPerSample = 0;
+    let dataSize = -1;
+
+    let offset = 12;
+    while (offset + 8 <= hdrBuf.length) {
+      const chunkId = hdrBuf.toString('ascii', offset, offset + 4);
+      const chunkSize = hdrBuf.readUInt32LE(offset + 4);
+      const chunkStart = offset + 8;
+
+      if (chunkId === 'fmt ') {
+        if (chunkStart + 16 > hdrBuf.length) {
+          return { valid: false, reason: 'Truncated WAV fmt chunk' };
+        }
+        audioFormat = hdrBuf.readUInt16LE(chunkStart);
+        numChannels = hdrBuf.readUInt16LE(chunkStart + 2);
+        sampleRate = hdrBuf.readUInt32LE(chunkStart + 4);
+        bitsPerSample = hdrBuf.readUInt16LE(chunkStart + 14);
+        foundFmt = true;
+      } else if (chunkId === 'data') {
+        dataSize = Math.min(chunkSize, Math.max(0, stat.size - chunkStart));
+        break;
+      }
+
+      if (chunkSize > stat.size) break;
+      const next = chunkStart + chunkSize + (chunkSize % 2);
+      if (next <= offset || next >= hdrBuf.length) break;
+      offset = next;
+    }
+
+    if (!foundFmt || dataSize <= 0) {
+      return { valid: false, reason: 'Missing WAV fmt or non-empty audio data chunk' };
+    }
+    if (![1, 3].includes(audioFormat)) {
+      return { valid: false, reason: 'Unsupported WAV codec (only uncompressed PCM or IEEE Float WAV is supported)' };
+    }
+    if (numChannels < 1 || numChannels > 2) {
+      return { valid: false, reason: 'Greeting audio must be mono or stereo (1-2 channels)' };
+    }
+    if (![8, 16, 24, 32].includes(bitsPerSample)) {
+      return { valid: false, reason: 'Unsupported WAV bit depth (expected 8, 16, 24, or 32-bit)' };
+    }
+    if (sampleRate < 8000 || sampleRate > 96000) {
+      return { valid: false, reason: 'WAV sample rate must be between 8,000 Hz and 96,000 Hz' };
+    }
+
+    const bytesPerFrame = Math.floor(bitsPerSample / 8) * numChannels;
+    const totalFrames = bytesPerFrame > 0 ? Math.floor(dataSize / bytesPerFrame) : 0;
+    const durationSec = sampleRate > 0 ? totalFrames / sampleRate : 0;
+    if (totalFrames <= 0 || durationSec > 120) {
+      return { valid: false, reason: 'Greeting duration must be greater than 0 and at most 120 seconds' };
+    }
+
+    return { valid: true };
+  }
+
+  /**
    * Decodes any PCM / IEEE Float RIFF WAV buffer and linearly resamples to 16kHz 16-bit mono s16le PCM.
    */
   public static decodeWavTo16kMonoPcm(wavBuffer: Buffer): Buffer {
@@ -414,8 +710,8 @@ export class VoicemailCryptoService {
 
       if (chunkId === 'fmt ' && chunkEnd - chunkStart >= 16) {
         audioFormat = wavBuffer.readUInt16LE(chunkStart);
-        numChannels = Math.max(1, wavBuffer.readUInt16LE(chunkStart + 2));
-        sampleRate = Math.max(1000, wavBuffer.readUInt32LE(chunkStart + 4));
+        numChannels = Math.max(1, Math.min(8, wavBuffer.readUInt16LE(chunkStart + 2)));
+        sampleRate = Math.max(8000, Math.min(192000, wavBuffer.readUInt32LE(chunkStart + 4)));
         bitsPerSample = wavBuffer.readUInt16LE(chunkStart + 14);
       } else if (chunkId === 'data') {
         dataChunk = wavBuffer.subarray(chunkStart, chunkEnd);
@@ -428,16 +724,22 @@ export class VoicemailCryptoService {
     if (!dataChunk || dataChunk.length === 0) {
       return Buffer.alloc(0);
     }
+    if (![1, 3].includes(audioFormat) || ![8, 16, 24, 32].includes(bitsPerSample)) {
+      throw new Error('Unsupported WAV format or bit depth');
+    }
 
     // Fast path: already 16kHz mono 16-bit PCM
     if (audioFormat === 1 && numChannels === 1 && sampleRate === 16000 && bitsPerSample === 16) {
-      return Buffer.from(dataChunk);
+      return Buffer.from(dataChunk.subarray(0, Math.min(dataChunk.length, 16000 * 360 * 2)));
     }
 
     const bytesPerSample = Math.max(1, Math.floor(bitsPerSample / 8));
     const frameSize = bytesPerSample * numChannels;
     const totalFrames = Math.floor(dataChunk.length / frameSize);
     if (totalFrames <= 0) return Buffer.alloc(0);
+    if (totalFrames > sampleRate * 360) {
+      throw new Error('WAV audio exceeds maximum supported duration');
+    }
 
     const monoFloats = new Float32Array(totalFrames);
     for (let f = 0; f < totalFrames; f++) {
@@ -447,6 +749,7 @@ export class VoicemailCryptoService {
         let val = 0;
         if (audioFormat === 3 && bitsPerSample === 32 && pos + 4 <= dataChunk.length) {
           val = dataChunk.readFloatLE(pos);
+          if (!Number.isFinite(val)) val = 0;
         } else if (bitsPerSample === 8) {
           val = (dataChunk.readUInt8(pos) - 128) / 128.0;
         } else if (bitsPerSample === 16 && pos + 2 <= dataChunk.length) {
@@ -486,14 +789,15 @@ export class VoicemailCryptoService {
     if (sourceRate === targetRate) {
       const out = Buffer.alloc(monoFloats.length * 2);
       for (let i = 0; i < monoFloats.length; i++) {
-        const s = Math.max(-1, Math.min(1, monoFloats[i]));
+        const raw = Number.isFinite(monoFloats[i]) ? monoFloats[i] : 0;
+        const s = Math.max(-1, Math.min(1, raw));
         out.writeInt16LE(Math.round(s * 32767), i * 2);
       }
       return out;
     }
 
     const ratio = sourceRate / targetRate;
-    const outLength = Math.max(1, Math.floor(monoFloats.length / ratio));
+    const outLength = Math.min(16000 * 360, Math.max(1, Math.floor(monoFloats.length / ratio)));
     const out = Buffer.alloc(outLength * 2);
 
     for (let i = 0; i < outLength; i++) {
@@ -502,7 +806,7 @@ export class VoicemailCryptoService {
       const idx1 = Math.min(monoFloats.length - 1, idx0 + 1);
       const frac = srcIdx - idx0;
       const sample = monoFloats[idx0] * (1 - frac) + monoFloats[idx1] * frac;
-      const clamped = Math.max(-1, Math.min(1, sample));
+      const clamped = Number.isFinite(sample) ? Math.max(-1, Math.min(1, sample)) : 0;
       out.writeInt16LE(Math.round(clamped * 32767), i * 2);
     }
 

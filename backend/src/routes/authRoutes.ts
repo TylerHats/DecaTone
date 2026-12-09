@@ -55,6 +55,10 @@ function setSessionCookie(req: Request, res: Response, token: string) {
   res.cookie('token', token, getSessionCookieOptions(req));
 }
 
+export function hashResetToken(rawToken: string): string {
+  return 'sha256:' + crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
 // Get phone numbering options for registration or profile change
 router.get('/number-options', async (_req: Request, res: Response) => {
   try {
@@ -138,7 +142,17 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
 
     const config = await getPhoneConfig();
     let assignedNumber = requestedPhoneNumber?.trim();
-    let assignedAreaCode = requestedAreaCode?.trim();
+    let assignedAreaCode = config.areaCodeEnabled
+      ? (requestedAreaCode?.trim() || config.defaultAreaCode || undefined)
+      : undefined;
+
+    if (
+      assignedAreaCode &&
+      config.allowedAreaCodes.length > 0 &&
+      !config.allowedAreaCodes.includes(assignedAreaCode)
+    ) {
+      return res.status(400).json({ error: `Invalid area code ${assignedAreaCode}` });
+    }
 
     if (assignedNumber && config.allowUserChoice) {
       const validation = validateChosenNumber(assignedNumber, config);
@@ -253,7 +267,7 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
     });
   } catch (err: any) {
     console.error('Registration error:', err);
-    return res.status(500).json({ error: `Registration failed: ${err.message}` });
+    return res.status(500).json({ error: 'Registration failed' });
   }
 });
 
@@ -273,11 +287,13 @@ router.post('/forgot-password', forgotPasswordLimiter, async (req: Request, res:
 
     if (user && user.email) {
       const resetToken = crypto.randomBytes(32).toString('hex');
+      const hashedToken = hashResetToken(resetToken);
       const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
 
+      await execute('DELETE FROM password_resets WHERE user_id = ? AND used_at IS NULL', [user.id]);
       await execute(
         'INSERT INTO password_resets (user_id, token, expires_at) VALUES (?, ?, ?)',
-        [user.id, resetToken, expiresAt]
+        [user.id, hashedToken, expiresAt]
       );
 
       getSafePublicBaseUrl(req)
@@ -302,12 +318,13 @@ router.get('/verify-reset-token', resetVerifyLimiter, async (req: Request, res: 
       return res.status(400).json({ error: 'Reset token is required' });
     }
 
+    const hashedToken = hashResetToken(String(token));
     const resetRow = await queryOne<any>(
       `SELECT pr.*, u.username, u.encryption_public_key, u.recovery_encrypted_private_key, u.recovery_key_salt
        FROM password_resets pr
        JOIN users u ON u.id = pr.user_id
        WHERE pr.token = ? AND pr.used_at IS NULL AND datetime(pr.expires_at) > datetime('now')`,
-      [token]
+      [hashedToken]
     );
 
     if (!resetRow) {
@@ -348,17 +365,32 @@ router.post('/reset-password', resetPasswordLimiter, async (req: Request, res: R
       return res.status(400).json({ error: 'New password must be at least 8 characters' });
     }
 
+    const hashedToken = hashResetToken(String(token));
     const resetRow = await queryOne<any>(
       `SELECT pr.*, u.id as user_id, u.encryption_public_key as current_pub_key,
               u.recovery_encrypted_private_key as current_rec_enc, u.recovery_key_salt as current_rec_salt
        FROM password_resets pr
        JOIN users u ON u.id = pr.user_id
        WHERE pr.token = ? AND pr.used_at IS NULL AND datetime(pr.expires_at) > datetime('now')`,
-      [token]
+      [hashedToken]
     );
 
     if (!resetRow) {
       return res.status(400).json({ error: 'This password reset link is invalid or has expired' });
+    }
+
+    if (clientPubKey || clientEncPrivKey || clientKeySalt) {
+      if (!isValidP256UncompressedPublicKey(clientPubKey) || !clientEncPrivKey || !clientKeySalt) {
+        return res.status(400).json({ error: 'Invalid P-256 encryption key bundle format' });
+      }
+    }
+
+    const consumed = await execute(
+      'UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = ? AND used_at IS NULL',
+      [resetRow.id]
+    );
+    if (consumed.changes !== 1) {
+      return res.status(400).json({ error: 'This password reset link is invalid or has already been used' });
     }
 
     const newHash = await bcrypt.hash(newPassword, 10);
@@ -368,9 +400,6 @@ router.post('/reset-password', resetPasswordLimiter, async (req: Request, res: R
     let keySalt: string;
 
     if (clientPubKey || clientEncPrivKey || clientKeySalt) {
-      if (!isValidP256UncompressedPublicKey(clientPubKey) || !clientEncPrivKey || !clientKeySalt) {
-        return res.status(400).json({ error: 'Invalid P-256 encryption key bundle format' });
-      }
       encryptionPublicKey = String(clientPubKey).trim();
       encryptedPrivateKey = String(clientEncPrivKey).trim();
       keySalt = String(clientKeySalt).trim();
@@ -411,7 +440,12 @@ router.post('/reset-password', resetPasswordLimiter, async (req: Request, res: R
       await execute('UPDATE phones SET wrapped_vm_key = NULL WHERE user_id = ?', [resetRow.user_id]);
     }
 
-    await execute('UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = ?', [resetRow.id]);
+    await phoneSwitchService.disconnectAllForUser(resetRow.user_id, 'Password reset');
+
+    await execute('DELETE FROM password_resets WHERE user_id = ? AND id != ? AND used_at IS NULL', [
+      resetRow.user_id,
+      resetRow.id
+    ]);
 
     return res.json({
       message: 'Password reset successfully! You can now sign in with your new password.',
@@ -444,13 +478,13 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
-    if (user.is_disabled) {
-      return res.status(403).json({ error: user.disabled_reason || 'This account has been disabled by an administrator' });
-    }
-
     const isValid = await bcrypt.compare(password, user.password_hash);
     if (!isValid) {
       return res.status(401).json({ error: 'Invalid username or password' });
+    }
+
+    if (user.is_disabled) {
+      return res.status(403).json({ error: user.disabled_reason || 'This account has been disabled by an administrator' });
     }
 
     let keySalt = user.key_salt;
@@ -634,6 +668,14 @@ router.put('/encryption-keys', authenticateToken, async (req: AuthenticatedReque
           req.user!.id
         ]
       );
+    } else if (keypairChanged) {
+      await execute(
+        `UPDATE users
+         SET encryption_public_key = ?, encrypted_private_key = ?, key_salt = ?,
+             recovery_encrypted_private_key = NULL, recovery_key_salt = NULL
+         WHERE id = ?`,
+        [String(encryptionPublicKey).trim(), String(encryptedPrivateKey).trim(), String(keySalt).trim(), req.user!.id]
+      );
     } else {
       await execute(
         'UPDATE users SET encryption_public_key = ?, encrypted_private_key = ?, key_salt = ? WHERE id = ?',
@@ -677,8 +719,14 @@ router.put('/recovery-key', authenticateToken, async (req: AuthenticatedRequest,
   }
 });
 
+const sensitiveAccountLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many account security attempts. Please try again later.'
+});
+
 // Change Password (verifies currentPassword, increments token_version, re-wraps or saves key bundle, issues fresh JWT)
-router.put('/change-password', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.put('/change-password', authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
       currentPassword,
@@ -773,20 +821,34 @@ router.put('/change-password', authenticateToken, async (req: AuthenticatedReque
 
     const keypairChanged = user.encryption_public_key !== encryptionPublicKey;
 
-    await execute(
-      `UPDATE users
-       SET password_hash = ?,
-           token_version = ?,
-           encryption_public_key = ?,
-           encrypted_private_key = ?,
-           key_salt = ?
-       WHERE id = ?`,
-      [newPasswordHash, nextTokenVersion, encryptionPublicKey, encryptedPrivateKey, keySalt, user.id]
-    );
-
     if (keypairChanged) {
+      await execute(
+        `UPDATE users
+         SET password_hash = ?,
+             token_version = ?,
+             encryption_public_key = ?,
+             encrypted_private_key = ?,
+             key_salt = ?,
+             recovery_encrypted_private_key = NULL,
+             recovery_key_salt = NULL
+         WHERE id = ?`,
+        [newPasswordHash, nextTokenVersion, encryptionPublicKey, encryptedPrivateKey, keySalt, user.id]
+      );
       await execute('UPDATE phones SET wrapped_vm_key = NULL WHERE user_id = ?', [user.id]);
+    } else {
+      await execute(
+        `UPDATE users
+         SET password_hash = ?,
+             token_version = ?,
+             encryption_public_key = ?,
+             encrypted_private_key = ?,
+             key_salt = ?
+         WHERE id = ?`,
+        [newPasswordHash, nextTokenVersion, encryptionPublicKey, encryptedPrivateKey, keySalt, user.id]
+      );
     }
+
+    await phoneSwitchService.disconnectAllForUser(user.id, 'Password changed');
 
     const token = signUserJwt({
       id: user.id,
@@ -804,7 +866,8 @@ router.put('/change-password', authenticateToken, async (req: AuthenticatedReque
       encryptedPrivateKey
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to change password' });
+    console.error('[Change Password Error]:', err);
+    return res.status(500).json({ error: 'Failed to change password' });
   }
 });
 
@@ -898,7 +961,8 @@ router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res:
     if (String(err?.message || '').includes('SQLITE_CONSTRAINT')) {
       return res.status(409).json({ error: 'That email address is already in use by another account' });
     }
-    return res.status(500).json({ error: err.message || 'Failed to update profile' });
+    console.error('[Update Profile Error]:', err);
+    return res.status(500).json({ error: 'Failed to update profile' });
   }
 });
 
@@ -952,7 +1016,8 @@ router.get('/export-data', authenticateToken, async (req: AuthenticatedRequest, 
       [userId]
     );
 
-    res.setHeader('Content-Disposition', `attachment; filename="decatone-export-${profile?.username || userId}.json"`);
+    const safeFilenameUser = String(profile?.username || userId).replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="decatone-export-${safeFilenameUser}.json"`);
     return res.json({
       exportedAt: new Date().toISOString(),
       profile,
@@ -968,7 +1033,7 @@ router.get('/export-data', authenticateToken, async (req: AuthenticatedRequest, 
 });
 
 // Self-Service Account Deletion
-router.delete('/account', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.delete('/account', authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user!.id;
     const { password } = req.body || {};
@@ -999,7 +1064,7 @@ router.delete('/account', authenticateToken, async (req: AuthenticatedRequest, r
       }
     }
 
-    await phoneSwitchService.hangupAllForUser(userId);
+    await phoneSwitchService.disconnectAllForUser(userId, 'Account deleted');
 
     const vms = await query<any>('SELECT audio_url FROM voicemails WHERE user_id = ?', [userId]);
     for (const vm of vms) {
@@ -1050,7 +1115,8 @@ router.delete('/account', authenticateToken, async (req: AuthenticatedRequest, r
 
     return res.json({ message: 'Your account and associated personal data have been permanently deleted.' });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to delete account' });
+    console.error('[Delete Account Error]:', err);
+    return res.status(500).json({ error: 'Failed to delete account' });
   }
 });
 
