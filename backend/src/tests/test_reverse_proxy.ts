@@ -114,7 +114,49 @@ async function runTests() {
     assert(rejected && app.get('trust proxy') !== true, 'invalid trust value rejected without changing the active value');
     await tlsManagerService.updateConfig({ trustProxy: true });
     assert(JSON.stringify(app.get('trust proxy')) === JSON.stringify(['loopback', 'uniquelocal']), 'legacy boolean true maps to the safe suggested list');
+    let hopRejected = false;
+    try {
+      await tlsManagerService.updateConfig({ trustProxy: '1' });
+    } catch {
+      hopRejected = true;
+    }
+    assert(hopRejected, 'new hop counts are refused when saved from the UI/API');
     console.log('✓ Per-client buckets behind a trusted proxy; spoofing resistance verified');
+
+    console.log('\n--- 3b. Legacy hop-count migration ---');
+    const origWarn2 = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...a: any[]) => warnings.push(a.join(' '));
+    try {
+      for (const legacy of ['1', 'true', '2']) {
+        await execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('trust_proxy', ?)", [legacy]);
+        await execute("DELETE FROM system_settings WHERE key = 'trust_proxy_migrated_from'");
+        await tlsManagerService.applyTrustProxy();
+        assert(JSON.stringify(app.get('trust proxy')) === JSON.stringify(['loopback', 'uniquelocal']), `hop value '${legacy}' migrated to the address list`);
+        const st: any = await tlsManagerService.getStatus();
+        assert(st.trustProxyRaw === 'loopback, uniquelocal' && st.trustProxyMigratedFrom === legacy, `migration recorded for '${legacy}'`);
+      }
+      assert(warnings.some((w) => w.includes('Migrated saved trust_proxy hop count')), 'migration is logged');
+      const before = warnings.length;
+      assert((await tlsManagerService.migrateLegacyTrustProxy()) === false, 'second migration run is a no-op');
+      await tlsManagerService.applyTrustProxy();
+      assert(warnings.length === before, 'idempotent: nothing logged again');
+      await tlsManagerService.updateConfig({ trustProxy: '127.0.0.1' });
+      assert(((await tlsManagerService.getStatus()) as any).trustProxyMigratedFrom === null, 'saving a value clears the migration notice');
+      await execute("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('trust_proxy', 'false')");
+      assert((await tlsManagerService.migrateLegacyTrustProxy()) === false, "'false' is not migrated");
+
+      process.env.TRUST_PROXY = '1';
+      await tlsManagerService.applyTrustProxy();
+      assert(app.get('trust proxy') === 1, 'TRUST_PROXY env hop count is still honoured');
+      assert(warnings.some((w) => w.includes('TRUST_PROXY=1 is a hop count')), 'env hop count logs a deprecation warning');
+      const row: any = await (await import('../db/connection')).queryOne("SELECT value FROM system_settings WHERE key = 'trust_proxy'");
+      assert(row.value === 'false', 'env value is never written to the database');
+    } finally {
+      delete process.env.TRUST_PROXY;
+      console.warn = origWarn2;
+    }
+    console.log('✓ Hop counts migrate once (logged, idempotent), env hop counts still work with a warning');
 
     console.log('\n--- 4. Proxy test endpoint ---');
     await tlsManagerService.updateConfig({ trustProxy: 'false' });

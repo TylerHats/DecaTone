@@ -208,8 +208,8 @@ async function runTests() {
     assert(parseTrustProxyValue('false') === false, "Default trust_proxy 'false' must parse to boolean false");
     assert(parseTrustProxyValue('1') === 1, "trust_proxy '1' must parse to hop count 1");
 
-    await tlsManagerService.updateConfig({ trustProxy: '1' });
-    assert(app.get('trust proxy') === 1, 'updateConfig({ trustProxy: "1" }) must update Express trust proxy dynamically');
+    await tlsManagerService.updateConfig({ trustProxy: 'loopback' });
+    assert(JSON.stringify(app.get('trust proxy')) === JSON.stringify(['loopback']), 'updateConfig({ trustProxy: "loopback" }) must update Express trust proxy dynamically');
     await tlsManagerService.updateConfig({ trustProxy: 'false' });
     assert(app.get('trust proxy') === false, 'updateConfig({ trustProxy: "false" }) must restore false dynamically');
 

@@ -13,7 +13,7 @@ import { isReservedNumberOrPrefix } from '../services/phoneAllocationService';
 import { TtsAudioService, TtsEngineType } from '../services/ttsAudioService';
 import { tlsManagerService, TlsMode, validatePublicBaseUrl } from '../services/tlsManagerService';
 import { proxyCheckHttpHandler } from '../services/proxyCheckService';
-import { parseTrustProxySetting, SUGGESTED_TRUSTED_PROXIES } from '../config/proxyTrust';
+import { parseSavableTrustProxySetting, SUGGESTED_TRUSTED_PROXIES } from '../config/proxyTrust';
 
 const router = Router();
 
@@ -168,7 +168,7 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     } = req.body;
 
     if (trustProxy !== undefined && trustProxy !== true) {
-      const parsedTrust = parseTrustProxySetting(trustProxy);
+      const parsedTrust = parseSavableTrustProxySetting(trustProxy);
       if (!parsedTrust.ok) {
         return res.status(400).json({ error: parsedTrust.error });
       }

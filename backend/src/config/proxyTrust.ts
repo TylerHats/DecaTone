@@ -93,6 +93,18 @@ export function parseTrustProxySetting(raw: unknown): ParsedTrustProxy {
   return { ok: true, kind: 'list', value: entries, normalized: entries.join(', ') };
 }
 
+export const HOP_COUNT_NOT_SAVABLE =
+  'Hop counts are no longer saved here because they also trust clients that bypass the proxy. Enter your proxy\'s address or network instead (Test proxy setup shows it). The TRUST_PROXY environment variable still accepts hop counts.';
+
+/** Parse a value an admin is saving (setup wizard / Admin Center): like parseTrustProxySetting, but hop counts are refused. */
+export function parseSavableTrustProxySetting(raw: unknown): ParsedTrustProxy {
+  const parsed = parseTrustProxySetting(raw);
+  if (parsed.ok && parsed.kind === 'hops') {
+    return { ok: false, kind: 'off', value: false, normalized: 'false', error: HOP_COUNT_NOT_SAVABLE };
+  }
+  return parsed;
+}
+
 export function compileTrust(value: TrustProxyValue): TrustFn {
   if (value === false) return () => false;
   if (typeof value === 'number') return (_addr, i) => i < value;

@@ -14,7 +14,7 @@ import {
   ensureDirectories
 } from './config/paths';
 import { runMigrations } from './db/migrations';
-import { query, queryOne, execute } from './db/connection';
+import { query, queryOne, execute, closeDatabase } from './db/connection';
 import { authenticateWebSocketRequest } from './middleware/authMiddleware';
 import rateLimit from 'express-rate-limit';
 import { limiterOptions, RATE_LIMITS } from './middleware/rateLimit';
@@ -521,10 +521,53 @@ async function startServer() {
 
     // Attach WebSocket Phone Switchboard & E2EE Audio Router
     phoneSwitchService.init(server);
+
+    installShutdownHandlers(server);
   } catch (err) {
     console.error('Failed to start DecaTone server:', err);
     process.exit(1);
   }
+}
+
+/** Forced exit if graceful shutdown stalls; well under Docker's default 10 s stop timeout. */
+const SHUTDOWN_FORCE_EXIT_MS = 6000;
+let shuttingDown = false;
+
+/**
+ * Graceful shutdown on SIGTERM / SIGINT (docker stop, Ctrl+C). Node running as PID 1 in a container
+ * has no default signal handling, so without this `docker stop` waited 10 s and then killed it.
+ * Order: stop accepting connections, close WebSockets with 1001, stop MQTT/ACME, checkpoint and close SQLite.
+ */
+function installShutdownHandlers(server: http.Server | https.Server): void {
+  const shutdown = async (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const started = Date.now();
+    console.log(`[Shutdown] ${signal} received, shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error(`[Shutdown] Graceful shutdown took longer than ${SHUTDOWN_FORCE_EXIT_MS} ms; forcing exit.`);
+      process.exit(1);
+    }, SHUTDOWN_FORCE_EXIT_MS);
+    forceTimer.unref();
+    try {
+      const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+      // Idle keep-alive sockets would hold server.close() open.
+      (server as any).closeIdleConnections?.();
+      await phoneSwitchService.shutdown();
+      try { homeAssistantMqttService.disconnect(); } catch {}
+      try { tlsManagerService.stopAcmeChallengeHttpServer(); } catch {}
+      await Promise.race([httpClosed, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+      (server as any).closeAllConnections?.();
+      await closeDatabase();
+      console.log(`[Shutdown] Clean shutdown in ${Date.now() - started} ms.`);
+      process.exit(0);
+    } catch (err) {
+      console.error('[Shutdown] Error during shutdown:', err);
+      process.exit(1);
+    }
+  };
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT'));
 }
 
 if (require.main === module) {
