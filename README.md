@@ -3,7 +3,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="DecaTone Logo" width="180" style="border-radius: 20px; box-shadow: 0 0 25px rgba(14, 165, 233, 0.4);" />
 
-  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.1)</h3>
+  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.2)</h3>
 
   [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
   [![Docker Image](https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fdecatone-blue?logo=docker)](https://hub.docker.com/r/tylerhats/decatone)
@@ -155,7 +155,7 @@ cd DecaTone
 ```
 
 Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-slim` (Debian 13)):
-- **`tylerhats/decatone:1.4.1`** (Pinned Release)
+- **`tylerhats/decatone:1.4.2`** (Pinned Release)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/decatone`) and GitHub Container Registry (`ghcr.io/tylerhats/decatone`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).

@@ -271,7 +271,7 @@ async function checkAndRunServerAutoUpdate(nowDate: Date): Promise<void> {
   if (nowDate.getTime() - lastCheckAt < minGapMs) return;
 
   const channel = map['server_auto_update_channel'] || map['update_channel'] || 'stable';
-  const installedVersion = map['installed_version'] || '1.4.1';
+  const installedVersion = map['installed_version'] || '1.4.2';
   const targetVersion = await resolveChannelTargetVersion(channel, '');
 
   await execute(
