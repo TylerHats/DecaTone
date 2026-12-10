@@ -158,7 +158,7 @@ Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-sli
 - **`tylerhats/decatone:1.4.0`** (Pinned Release)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 
-> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub as `tylerhats/decatone:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
+> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/decatone`) and GitHub Container Registry (`ghcr.io/tylerhats/decatone`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
 ### 2. Initial Setup Wizard & Unified TLS
 1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Piper** default or **Kokoro Neural ONNX** downloaded on demand) and saving your **Account Recovery Key**.
