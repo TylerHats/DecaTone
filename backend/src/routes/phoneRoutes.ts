@@ -2,7 +2,8 @@ import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import { execute, query, queryOne } from '../db/connection';
 import { authenticateToken, AuthenticatedRequest, isValidP256UncompressedPublicKey } from '../middleware/authMiddleware';
-import { createRateLimiter } from '../middleware/rateLimit';
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { DEVICE_ID_REGEX, phoneSwitchService, hashDeviceToken, verifyDeviceToken } from '../services/phoneSwitchService';
 import { homeAssistantMqttService } from '../services/homeAssistantMqttService';
 import { acousticCalibrationService } from '../services/acousticCalibrationService';
@@ -12,19 +13,25 @@ import { computePublicKeyFingerprint, verifyEcdsaP256Signature } from '../config
 
 const router = Router();
 
+// Device enrollment (/enroll) keeps its own limiter and runs before authentication. Everything
+// after the router.use() below is the signed-in web UI, limited per user.
+const apiIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.apiIp));
+const userApiLimiter = rateLimit(limiterOptions(RATE_LIMITS.userApi));
+
+
 const ENROLLMENT_WORDS = ['TONE', 'CALL', 'DIAL', 'RING', 'BELL', 'WIRE', 'POST', 'HOOK', 'ROTR', 'DESK', 'PULSE', 'LINE'];
 
-const enrollLimiter = createRateLimiter({
+const enrollLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 30,
   message: 'Too many device enrollment requests from this IP. Please try again later.'
-});
+}));
 
-const claimByCodeLimiter = createRateLimiter({
+const claimByCodeLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: 'Too many pairing code attempts. Please wait 15 minutes before trying again.'
-});
+}));
 
 function serializeWrappedVmKey(raw: any): string | null {
   if (!raw) return null;
@@ -151,7 +158,7 @@ router.post('/enroll', enrollLimiter, async (req: Request, res: Response) => {
 });
 
 // Authenticated Routes
-router.use(authenticateToken);
+router.use(apiIpLimiter, authenticateToken, userApiLimiter);
 
 // Claim / Pair a Rotary Telephone by Exact Word + Number Pairing Code (e.g. TONE-4821)
 router.post('/claim-by-code', claimByCodeLimiter, async (req: AuthenticatedRequest, res: Response) => {

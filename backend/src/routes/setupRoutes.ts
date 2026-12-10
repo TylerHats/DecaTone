@@ -6,7 +6,8 @@ import {
   isValidP256UncompressedPublicKey,
   signUserJwt
 } from '../middleware/authMiddleware';
-import { createRateLimiter } from '../middleware/rateLimit';
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { isReservedNumberOrPrefix } from '../services/phoneAllocationService';
 import { TtsAudioService, TtsEngineType } from '../services/ttsAudioService';
@@ -14,19 +15,19 @@ import { tlsManagerService, TlsMode } from '../services/tlsManagerService';
 
 const router = Router();
 
-const setupRateLimiter = createRateLimiter({
+const setupRateLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: 'Too many setup initialization attempts. Please wait 15 minutes.'
-});
+}));
 
 let setupInitializing = false;
 
-const setupTtsLimiter = createRateLimiter({
+const setupTtsLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 30,
   message: 'Too many setup voice preview requests. Please wait a moment.'
-});
+}));
 
 const OOBE_SAMPLE_PHRASE = 'Welcome to DecaTone. Your vintage rotary telephone switchboard is ready.';
 

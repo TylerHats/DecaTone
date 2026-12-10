@@ -1,3 +1,5 @@
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { Router, Response } from 'express';
 import os from 'os';
 import fs from 'fs';
@@ -46,7 +48,19 @@ import {
 import { DATA_DIR, TLS_DIR } from '../config/paths';
 
 const router = Router();
-router.use(authenticateToken, requireAdmin);
+
+// Per-IP limiter ahead of the token lookup, then per-admin limiters (keyed on the user id),
+// with tighter ones on backup, restore, upload, deletion, update and wipe operations.
+const apiIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.apiIp));
+const adminApiLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminApi));
+const adminUserDeleteLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminUserDelete));
+const adminFirmwareUploadLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminFirmwareUpload));
+const adminBackupOpsLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminBackupOps));
+const adminBackupRestoreLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminBackupRestore));
+const adminUpdateApplyLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminUpdateApply));
+const adminDestructiveLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminDestructive));
+
+router.use(apiIpLimiter, authenticateToken, requireAdmin, adminApiLimiter);
 
 const REPO_OWNER = 'TylerHats';
 const REPO_NAME = 'DecaTone';
@@ -491,7 +505,7 @@ router.put('/users/:id/phone-number', async (req: AuthenticatedRequest, res: Res
   }
 });
 
-router.delete('/users/:id', async (req: AuthenticatedRequest, res: Response) => {
+router.delete('/users/:id', adminUserDeleteLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const targetId = parseInt(req.params.id, 10);
     if (targetId === req.user!.id) {
@@ -667,7 +681,7 @@ router.post('/fleet/:deviceId/ota', async (req: AuthenticatedRequest, res: Respo
 });
 
 // 4. Firmware OTA Management
-router.post('/firmware/upload', uploadFirmware.single('firmware'), async (req: AuthenticatedRequest, res: Response) => {
+router.post('/firmware/upload', adminFirmwareUploadLimiter, uploadFirmware.single('firmware'), async (req: AuthenticatedRequest, res: Response) => {
   const stagedPath = req.file?.path;
   try {
     if (!req.file || !stagedPath) {
@@ -778,7 +792,7 @@ router.get('/backups', async (_req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-router.post('/backups/create', async (_req: AuthenticatedRequest, res: Response) => {
+router.post('/backups/create', adminBackupOpsLimiter, async (_req: AuthenticatedRequest, res: Response) => {
   try {
     const backup = await createBackupArchiveInternal();
     return res.json({
@@ -791,7 +805,7 @@ router.post('/backups/create', async (_req: AuthenticatedRequest, res: Response)
   }
 });
 
-router.get('/backups/download/:filename', async (req: AuthenticatedRequest, res: Response) => {
+router.get('/backups/download/:filename', adminBackupOpsLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const filename = path.basename(req.params.filename);
     const filePath = path.join(BACKUPS_DIR, filename);
@@ -819,7 +833,7 @@ router.get('/backups/download/:filename', async (req: AuthenticatedRequest, res:
   }
 });
 
-router.delete('/backups/:filename', async (req: AuthenticatedRequest, res: Response) => {
+router.delete('/backups/:filename', adminBackupOpsLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const filename = path.basename(req.params.filename);
     if (!filename.endsWith('.tar.gz') && !filename.endsWith('.db')) {
@@ -837,7 +851,7 @@ router.delete('/backups/:filename', async (req: AuthenticatedRequest, res: Respo
   }
 });
 
-router.post('/backups/restore', (req: AuthenticatedRequest, res: Response) => {
+router.post('/backups/restore', adminBackupRestoreLimiter, (req: AuthenticatedRequest, res: Response) => {
   restoreUpload.single('backup_file')(req, res, async (uploadErr: any) => {
     if (uploadErr) {
       return res.status(400).json({ error: uploadErr.message || 'Backup upload failed' });
@@ -1163,7 +1177,7 @@ router.post('/update/channel', async (req: AuthenticatedRequest, res: Response) 
   }
 });
 
-router.post('/update/apply', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/update/apply', adminUpdateApplyLimiter, async (req: AuthenticatedRequest, res: Response) => {
   if (!tryAcquireSelfUpdateLock()) {
     return res.status(409).json({ error: 'A server self-update is already in progress.' });
   }
@@ -1610,13 +1624,13 @@ router.post('/tls/local-ca/regenerate', async (req: AuthenticatedRequest, res: R
   }
 });
 
-router.post('/system/restart', async (_req: AuthenticatedRequest, res: Response) => {
+router.post('/system/restart', adminDestructiveLimiter, async (_req: AuthenticatedRequest, res: Response) => {
   res.json({ message: 'Restarting DecaTone server process...' });
   setTimeout(() => process.exit(0), 600).unref();
 });
 
 // 11. Factory Reset / System Wipe (also tears down active calls, MQTT, rotates JWT secret & clears cookie)
-router.post('/system/wipe', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/system/wipe', adminDestructiveLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     console.log('EXECUTING DECATONE SYSTEM FACTORY RESET...');
     await phoneSwitchService.resetAllRuntimeState();

@@ -16,7 +16,8 @@ import {
 import { runMigrations } from './db/migrations';
 import { query, queryOne, execute } from './db/connection';
 import { authenticateWebSocketRequest } from './middleware/authMiddleware';
-import { createRateLimiter } from './middleware/rateLimit';
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from './middleware/rateLimit';
 import { hashDeviceToken, phoneSwitchService, verifyDeviceToken } from './services/phoneSwitchService';
 import { initBackupScheduler } from './services/backupScheduler';
 import { initAutoUpdateScheduler } from './services/autoUpdateScheduler';
@@ -119,8 +120,12 @@ const BRANDING_MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon'
 };
 
+// Per-IP limits for static content and the unauthenticated firmware version lookup.
+const staticIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.staticIp));
+const publicInfoLimiter = rateLimit(limiterOptions(RATE_LIMITS.publicInfoIp));
+
 // Serve Custom or Default Branding Assets Safely (async stat + exact MIME type)
-app.use('/branding', async (req, res, next) => {
+app.use('/branding', staticIpLimiter, async (req, res, next) => {
   const safeName = path.basename(req.path || '');
   if (!safeName || safeName === '/' || safeName === '.' || safeName === '..') {
     return res.status(404).send('Not found');
@@ -266,7 +271,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // ESP32-S3 Firmware OTA Info & Authenticated Download Endpoints
-app.get('/api/firmware/info', async (_req, res) => {
+app.get('/api/firmware/info', publicInfoLimiter, async (_req, res) => {
   try {
     const versionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_version"');
     const sigRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "firmware_latest_signature"');
@@ -293,11 +298,11 @@ app.get('/api/firmware/info', async (_req, res) => {
   }
 });
 
-const firmwareDownloadLimiter = createRateLimiter({
+const firmwareDownloadLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 30,
   message: 'Too many firmware download requests. Please try again later.'
-});
+}));
 
 app.get('/api/firmware/download/latest', firmwareDownloadLimiter, async (req, res) => {
   try {
@@ -389,6 +394,7 @@ app.use('/api/legal', legalRoutes);
 if (fs.existsSync(FRONTEND_DIST_DIR)) {
   app.use(
     '/assets',
+    staticIpLimiter,
     express.static(path.join(FRONTEND_DIST_DIR, 'assets'), {
       etag: true,
       lastModified: true,
@@ -401,6 +407,7 @@ if (fs.existsSync(FRONTEND_DIST_DIR)) {
   );
 
   app.use(
+    staticIpLimiter,
     express.static(FRONTEND_DIST_DIR, {
       etag: false,
       lastModified: false,
@@ -413,7 +420,7 @@ if (fs.existsSync(FRONTEND_DIST_DIR)) {
     })
   );
 
-  app.get('*', (req, res) => {
+  app.get('*', staticIpLimiter, (req, res) => {
     if (
       !req.path.startsWith('/api') &&
       !req.path.startsWith('/uploads') &&
