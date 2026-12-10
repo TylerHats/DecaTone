@@ -19,6 +19,19 @@ import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { EmailService } from '../services/emailService';
 import { phoneSwitchService } from '../services/phoneSwitchService';
 
+/**
+ * local@domain.tld check without a backtracking regex. Same acceptance as
+ * /^[^\s@]+@[^\s@]+\.[^\s@]+$/ (plus the 254-character limit), which CodeQL flags as
+ * polynomial (js/polynomial-redos).
+ */
+function isValidEmailAddress(value: string): boolean {
+  if (value.length > 254 || /\s/.test(value)) return false;
+  const at = value.indexOf('@');
+  if (at <= 0 || value.indexOf('@', at + 1) !== -1) return false;
+  const domain = value.slice(at + 1);
+  return domain.slice(1, -1).includes('.');
+}
+
 const router = Router();
 
 const loginLimiter = createRateLimiter({
@@ -131,7 +144,7 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
 
     const cleanEmail = email?.trim() || null;
     if (cleanEmail) {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      if (!isValidEmailAddress(cleanEmail)) {
         return res.status(400).json({ error: 'Invalid email address format' });
       }
       const existingEmail = await queryOne('SELECT id FROM users WHERE email = ?', [cleanEmail]);
@@ -898,7 +911,7 @@ router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res:
     if (email !== undefined) {
       const cleanEmail = email ? String(email).trim() : null;
       if (cleanEmail) {
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        if (!isValidEmailAddress(cleanEmail)) {
           return res.status(400).json({ error: 'Please provide a valid email address' });
         }
         const dup = await queryOne('SELECT id FROM users WHERE email = ? AND id != ?', [cleanEmail, req.user!.id]);
