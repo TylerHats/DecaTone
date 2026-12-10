@@ -1,6 +1,6 @@
 {
   "name": "decatone",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "An open-source custom telephone switch system targeting vintage rotary hardware paired with ESP32-S3 IoT control and a modern web interface.",
   "license": "GPL-3.0-only",
   "private": true,
