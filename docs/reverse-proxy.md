@@ -11,13 +11,13 @@ DecaTone has to know which proxy to trust. Only trusted proxies may tell it the 
 With **Networking & TLS Mode** set to **Reverse Proxy / HTTP Mode**, the setup wizard asks:
 
 1. **Is DecaTone behind a reverse proxy?** Choose **No** when browsers and phones connect directly. Choose **Yes** when traffic goes through a proxy.
-2. **Trusted proxy addresses.** These are IPs, CIDR ranges or the presets `loopback` (127.0.0.1, ::1), `uniquelocal` (10/8, 172.16/12, 192.168/16, fc00::/7) and `linklocal`. Choosing **Yes** pre-fills `loopback, uniquelocal`. The tightest setting is your proxy's exact address, and the test shows you what it is.
+2. **Trusted proxy addresses.** These are IPs, CIDR ranges or the presets `loopback` (127.0.0.1, ::1), `uniquelocal` (10/8, 172.16/12, 192.168/16, fc00::/7) and `linklocal`. Choosing **Yes** pre-fills `loopback, uniquelocal`, which works for most home and Docker setups. Narrowing it is recommended, though: once the test finds your proxy, it offers **Use only <proxy IP>** (and **Use network <subnet>** for Docker) to replace the broad default.
 3. **Public URL** (optional) is the address people use, for example `https://phone.example.com`. Links in emails use it. An `https://` URL also tells the test to expect HTTPS.
 4. **Test proxy setup.** Open the wizard *through your proxy's address* and press the button. Nothing is saved by the test. It checks your current answers against what the server actually sees.
 
 ### Later: Admin Center
 
-**Admin Center → Settings → Networking, TLS Termination & Reverse Proxy** has the same controls and the same test. Changes apply immediately, with no restart. The page also warns when DecaTone has received proxy headers from an address it doesn't trust (and ignored them), when the setting is an old-style hop count, and when the saved or environment value is invalid.
+**Admin Center → Settings → Networking, TLS Termination & Reverse Proxy** has the same controls and the same test. Changes apply immediately, with no restart. The page also warns when DecaTone has received proxy headers from an address it doesn't trust (and ignored them), when an old hop-count setting was migrated (see below), when `TRUST_PROXY` is a hop count, and when the saved or environment value is invalid.
 
 ### Environment variables (Docker)
 
@@ -32,7 +32,7 @@ Accepted `TRUST_PROXY` values:
 
 - `false` / empty: no proxy. `X-Forwarded-*` headers are ignored.
 - An address list such as `172.18.0.2`, `172.18.0.0/16, loopback`, or `loopback, uniquelocal`.
-- A hop count `1`-`10`. This is still accepted for older installs but not recommended, because it also trusts clients that bypass the proxy and connect directly. The legacy value `true` means 1 hop. Express' "trust everything" mode is never used.
+- A hop count `1`-`10` (**`TRUST_PROXY` only**). It still works but logs a deprecation warning at startup, because it also trusts clients that bypass the proxy and connect directly. The legacy value `true` means 1 hop. The setup wizard and Admin Center no longer save hop counts. Express' "trust everything" mode is never used.
 
 ## What the test checks
 
@@ -119,6 +119,8 @@ Phones use the `/ws/phone` WebSocket, `/api/phone/enroll` and the firmware endpo
 
 ## Upgrading from older versions
 
-- Existing values keep working: `false` stays off, and a hop count such as `1` is still honoured (the Admin Center suggests replacing it with an address list).
+- `false` stays off.
+- **Saved hop counts are migrated automatically.** On the first start after upgrading, a saved `1`, `2`, `true` (or the old **Enable (1 hop)** button value) becomes `loopback, uniquelocal`. Old hop-count setups were almost always a proxy on the same host or a private/Docker network, so they keep working, and clients that bypass the proxy can no longer fake their address. The migration is logged once. Admin Center then shows a notice asking you to run **Test proxy setup** and narrow the list, and the notice goes away when you save. If your proxy has a public IP address, add that address after upgrading.
+- A hop count in `TRUST_PROXY` is left alone (the environment belongs to you) but logs a warning recommending an address.
 - WebSocket client addresses (shown for phone enrollment and used for the unpaired-registration limit) are now resolved the same way as for HTTP requests. Before, any non-false setting took the first `X-Forwarded-For` entry, which a client could fake.
 - Invalid values are now rejected when saved. An invalid `TRUST_PROXY` is logged and treated as `false` instead of being passed to Express.

@@ -12,6 +12,7 @@ import { DATA_DIR, TLS_DIR, ensureDirectories } from '../config/paths';
 import { execute, query, queryOne } from '../db/connection';
 import {
   getUntrustedForwardingSightings,
+  parseSavableTrustProxySetting,
   parseTrustProxySetting,
   SUGGESTED_TRUSTED_PROXIES,
   TrustProxyValue
@@ -165,6 +166,7 @@ class TlsManagerService {
           'tls_acme_staging',
           'tls_local_ca_hosts',
           'trust_proxy',
+          'trust_proxy_migrated_from',
           'public_base_url'
         )`
       );
@@ -199,11 +201,48 @@ class TlsManagerService {
     return { raw: map['trust_proxy'] ?? 'false', source: 'settings' };
   }
 
+  private envHopWarningLogged = false;
+
+  /**
+   * One-time migration of a saved hop-count trust setting ('1', '2', legacy 'true', or the old
+   * "Enable (1 hop)" button) to an address list. A hop count trusts whatever connects directly, so a
+   * client that bypasses the proxy could fake its address. Old setups were almost always a proxy on
+   * the same host or a private/Docker network, so they become `loopback, uniquelocal` (the same
+   * default the setup wizard suggests). The old value is kept in trust_proxy_migrated_from so Admin
+   * Center can ask the admin to narrow the list with "Test proxy setup". Idempotent: a list is never touched.
+   */
+  public async migrateLegacyTrustProxy(): Promise<boolean> {
+    try {
+      const row = await queryOne<{ value: string }>("SELECT value FROM system_settings WHERE key = 'trust_proxy'");
+      if (!row) return false;
+      const parsed = parseTrustProxySetting(row.value);
+      if (!parsed.ok || parsed.kind !== 'hops') return false;
+      await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['trust_proxy', SUGGESTED_TRUSTED_PROXIES]);
+      await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['trust_proxy_migrated_from', String(row.value)]);
+      console.warn(
+        `[Proxy] Migrated saved trust_proxy hop count '${row.value}' to '${SUGGESTED_TRUSTED_PROXIES}'. ` +
+          'Narrow it to your proxy\'s address with Admin Center → Networking & TLS → Test proxy setup.'
+      );
+      return true;
+    } catch (err) {
+      console.error('[Proxy] trust_proxy migration failed:', err);
+      return false;
+    }
+  }
+
   /** Applies the effective trust setting to Express (hot: takes effect on the next request). */
   public async applyTrustProxy(appOverride?: Express): Promise<TrustProxyValue> {
     const targetApp = appOverride || this.expressApp;
+    await this.migrateLegacyTrustProxy();
     const { raw, source } = await this.getTrustProxyRaw();
     const parsed = parseTrustProxySetting(raw);
+    if (source === 'env' && parsed.ok && parsed.kind === 'hops' && !this.envHopWarningLogged) {
+      this.envHopWarningLogged = true;
+      console.warn(
+        `[Proxy] TRUST_PROXY=${raw} is a hop count. It still works, but it also trusts clients that connect to DecaTone directly, ` +
+          'so they could fake their address. Prefer your proxy\'s address or network, e.g. TRUST_PROXY=172.18.0.0/16 (see docs/reverse-proxy.md).'
+      );
+    }
     if (!parsed.ok) {
       this.trustProxyError = `${source === 'env' ? 'TRUST_PROXY' : 'Saved trust_proxy'} value is invalid (${parsed.error}). Proxy headers are ignored until it is fixed.`;
       console.error(`[Proxy] ${this.trustProxyError}`);
@@ -739,6 +778,7 @@ class TlsManagerService {
       trustProxyKind: parsedTrust.kind,
       trustProxyError: this.trustProxyError || (parsedTrust.ok ? null : parsedTrust.error),
       trustProxyEnvLocked: trustProxyEnv.length > 0,
+      trustProxyMigratedFrom: map['trust_proxy_migrated_from'] || null,
       trustProxySuggested: SUGGESTED_TRUSTED_PROXIES,
       untrustedForwarding: getUntrustedForwardingSightings(),
       publicBaseUrl: publicBaseUrlEnv || map['public_base_url'] || '',
@@ -787,7 +827,7 @@ class TlsManagerService {
     if (params.trustProxy !== undefined) {
       // Older clients sent a boolean; `true` now means the safe suggested list, never "trust everyone".
       const candidate = params.trustProxy === true ? SUGGESTED_TRUSTED_PROXIES : params.trustProxy;
-      const parsed = parseTrustProxySetting(candidate);
+      const parsed = parseSavableTrustProxySetting(candidate);
       if (!parsed.ok) throw new Error(parsed.error);
       trustToStore = parsed.normalized;
     }
@@ -799,6 +839,8 @@ class TlsManagerService {
     }
     if (trustToStore !== undefined) {
       await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['trust_proxy', trustToStore]);
+      // The admin has now chosen a value themselves; drop the "migrated from a hop count" notice.
+      await execute("DELETE FROM system_settings WHERE key = 'trust_proxy_migrated_from'");
       await this.applyTrustProxy();
     }
     if (publicUrlToStore !== undefined) {

@@ -169,6 +169,7 @@ export class PhoneSwitchService {
   private trustFnGetter: () => TrustFn = () => () => false;
   private extraUpgradeHandlers = new Map<string, (request: any, socket: any, head: any) => void>();
   private cachedTimezone: string | null = null;
+  private wss: WebSocket.Server | null = null;
 
   constructor() {
     const cleanupTimer = setInterval(() => this.cleanupStaleDevices(), 30000);
@@ -4490,6 +4491,7 @@ export class PhoneSwitchService {
         return false;
       }
     });
+    this.wss = wss;
 
     server.on('upgrade', async (request: any, socket: any, head: any) => {
       try {
@@ -4522,6 +4524,39 @@ export class PhoneSwitchService {
         socket.destroy();
       }
     });
+  }
+
+  /**
+   * Graceful shutdown: tell every phone and browser socket the server is going away (1001) so they
+   * reconnect promptly to the restarted server, then terminate any socket that hasn't closed.
+   */
+  public async shutdown(timeoutMs = 1500): Promise<void> {
+    const wss = this.wss;
+    if (!wss) return;
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {}
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        for (const client of wss.clients) {
+          try {
+            client.terminate();
+          } catch {}
+        }
+        resolve();
+      }, timeoutMs);
+      const poll = setInterval(() => {
+        if (wss.clients.size === 0) {
+          clearTimeout(timer);
+          clearInterval(poll);
+          resolve();
+        }
+      }, 50);
+      timer.unref?.();
+    });
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
   }
 
   public getPhoneClient(deviceId: string): PhoneSocketClient | undefined {

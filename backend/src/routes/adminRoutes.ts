@@ -37,7 +37,7 @@ import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { getPhoneConfig, isReservedNumberOrPrefix } from '../services/phoneAllocationService';
 import { tlsManagerService, validatePublicBaseUrl } from '../services/tlsManagerService';
 import { proxyCheckHttpHandler } from '../services/proxyCheckService';
-import { parseTrustProxySetting } from '../config/proxyTrust';
+import { parseSavableTrustProxySetting } from '../config/proxyTrust';
 import {
   ensureOtaSigningKeypair,
   getCachedFirmwareSha256,
@@ -1764,7 +1764,7 @@ router.post('/settings', async (req: AuthenticatedRequest, res: Response) => {
     }
 
     if ('trust_proxy' in settings) {
-      const parsedTrust = parseTrustProxySetting(settings.trust_proxy);
+      const parsedTrust = parseSavableTrustProxySetting(settings.trust_proxy);
       if (!parsedTrust.ok) {
         return res.status(400).json({ error: parsedTrust.error });
       }

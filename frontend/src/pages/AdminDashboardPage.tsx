@@ -2354,9 +2354,16 @@ export const AdminDashboardPage: React.FC = () => {
             {sslStatus?.trustProxyError && (
               <div style={{ color: '#f87171', fontSize: '0.82rem', marginBottom: '0.75rem' }}>{sslStatus.trustProxyError}</div>
             )}
+            {sslStatus?.trustProxyMigratedFrom && (
+              <div style={{ color: 'var(--accent-amber)', fontSize: '0.82rem', marginBottom: '0.75rem' }}>
+                Your old proxy setting (&quot;{sslStatus.trustProxyMigratedFrom}&quot;, a hop count) was converted to <code>{sslStatus.trustProxyRaw}</code> so it keeps
+                working and clients that bypass the proxy can no longer fake their address. Run <strong>Test proxy setup</strong> through your proxy to narrow it to
+                the proxy&apos;s address, then save. This notice goes away once you save.
+              </div>
+            )}
             {sslStatus?.trustProxyKind === 'hops' && (
               <div style={{ color: 'var(--accent-amber)', fontSize: '0.82rem', marginBottom: '0.75rem' }}>
-                Proxy trust is set as a hop count ({sslStatus.trustProxyRaw}). That also trusts clients that connect directly, so they could fake their address. Replace it with your proxy&apos;s address and run the test.
+                TRUST_PROXY is set to a hop count ({sslStatus.trustProxyRaw}). It still works, but it also trusts clients that connect directly, so they could fake their address. Set TRUST_PROXY to your proxy&apos;s address or network instead (see docs/reverse-proxy.md).
               </div>
             )}
             {Array.isArray(sslStatus?.untrustedForwarding) && sslStatus.untrustedForwarding.length > 0 && (

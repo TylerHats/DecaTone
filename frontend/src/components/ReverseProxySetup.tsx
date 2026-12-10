@@ -44,6 +44,13 @@ const STATUS_STYLE: Record<Check['status'], { color: string; Icon: React.FC<any>
   info: { color: 'var(--text-muted)', Icon: Info }
 };
 
+const BROAD_ENTRIES = new Set(['uniquelocal', 'linklocal', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']);
+
+/** True when the list relies on broad private-network presets/ranges rather than specific proxy addresses. */
+export function isBroadTrustList(list: string): boolean {
+  return list.split(/[\s,]+/).some((p) => BROAD_ENTRIES.has(p.trim().toLowerCase()));
+}
+
 function addEntry(list: string, entry: string): string {
   const parts = list.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean);
   if (!parts.includes(entry)) parts.push(entry);
@@ -164,6 +171,9 @@ export const ReverseProxySetup: React.FC<Props> = ({ value, onChange, checkEndpo
 
   const observed = result?.observed;
   const detectedPeer: string | undefined = observed?.forwardingHeadersPresent && !observed?.peerTrusted ? observed.peerAddress : undefined;
+  // Proxy found and already trusted, but only through a broad default: offer to replace it with something tighter.
+  const narrowPeer: string | undefined =
+    value.behindProxy && observed?.forwardingHeadersPresent && observed?.peerTrusted && isBroadTrustList(value.trustedProxies) ? observed.peerAddress : undefined;
   const summary =
     result?.overall === 'pass'
       ? 'Everything looks right.'
@@ -219,6 +229,24 @@ export const ReverseProxySetup: React.FC<Props> = ({ value, onChange, checkEndpo
               </button>
             ))}
           </div>
+          {isBroadTrustList(value.trustedProxies) && (
+            <div
+              style={{
+                marginTop: '0.5rem',
+                padding: '0.55rem 0.75rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(14, 165, 233, 0.1)',
+                border: '1px solid rgba(14, 165, 233, 0.35)',
+                fontSize: '0.78rem',
+                color: 'var(--text-muted)',
+                lineHeight: 1.45
+              }}
+            >
+              <strong style={{ color: '#fff' }}>Tip:</strong> this default trusts every private address, which works for most home setups. It also means any device on
+              your private networks could pretend to be someone else. Press <strong>Test proxy setup</strong> below and DecaTone will offer to narrow it to just your
+              proxy&apos;s address or network.
+            </div>
+          )}
           <p style={{ fontSize: '0.76rem', color: 'var(--text-dim)', margin: '0.45rem 0 0' }}>
             Only these addresses may tell DecaTone the real client IP and HTTPS status. The tightest choice is your proxy's exact address; the test below shows it. A
             Docker container's address can change when it is recreated, so for Docker the network range (for example 172.18.0.0/16) is more robust. Hop counts such as
@@ -279,6 +307,36 @@ export const ReverseProxySetup: React.FC<Props> = ({ value, onChange, checkEndpo
                       Trust Docker network {observed.dockerSubnetSuggestion}
                     </button>
                   )}
+                </div>
+              )}
+              {narrowPeer && !trustEnvLocked && (
+                <div
+                  style={{
+                    marginTop: '0.65rem',
+                    padding: '0.7rem 0.85rem',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(52, 211, 153, 0.1)',
+                    border: '1px solid rgba(52, 211, 153, 0.4)'
+                  }}
+                >
+                  <div style={{ fontSize: '0.84rem', color: '#fff', fontWeight: 600, marginBottom: '0.3rem' }}>Recommended: trust only your proxy</div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '0.5rem', lineHeight: 1.45 }}>
+                    Your proxy is at <code>{narrowPeer}</code>. Replacing the broad default with it means no other device can fake its address.
+                    {observed?.dockerSubnetSuggestion
+                      ? ` If the proxy is a Docker container, its address may change when it's recreated; its network ${observed.dockerSubnetSuggestion} survives that.`
+                      : ''}
+                    {' '}Run the test again afterwards to confirm.
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => set({ trustedProxies: narrowPeer })}>
+                      Use only {narrowPeer}
+                    </button>
+                    {observed?.dockerSubnetSuggestion && (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => set({ trustedProxies: observed.dockerSubnetSuggestion })}>
+                        Use network {observed.dockerSubnetSuggestion}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
               {observed && (
