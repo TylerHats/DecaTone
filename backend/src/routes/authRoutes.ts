@@ -11,7 +11,8 @@ import {
   isValidP256UncompressedPublicKey,
   signUserJwt
 } from '../middleware/authMiddleware';
-import { createRateLimiter } from '../middleware/rateLimit';
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { getSafePublicBaseUrl } from '../config/secrets';
 import { GREETINGS_DIR, VOICEMAILS_DIR } from '../config/paths';
 import { getPhoneConfig, isNumberAvailable, generateAvailableNumber, validateChosenNumber } from '../services/phoneAllocationService';
@@ -34,35 +35,44 @@ function isValidEmailAddress(value: string): boolean {
 
 const router = Router();
 
-const loginLimiter = createRateLimiter({
+// Authenticated account routes: a generous per-IP limiter runs before the token lookup,
+// then a per-user limiter keyed on the authenticated user id (see middleware/rateLimit.ts).
+const apiIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.apiIp));
+const userApiLimiter = rateLimit(limiterOptions(RATE_LIMITS.userApi));
+const accountSecurityLimiter = rateLimit(limiterOptions(RATE_LIMITS.accountSecurity));
+const profileChangeLimiter = rateLimit(limiterOptions(RATE_LIMITS.profileChange));
+const exportDataLimiter = rateLimit(limiterOptions(RATE_LIMITS.exportData));
+
+
+const loginLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 20,
   message: 'Too many login attempts from this IP. Please try again in 15 minutes.'
-});
+}));
 
-const registerLimiter = createRateLimiter({
+const registerLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: 'Too many registration attempts from this IP. Please try again in 15 minutes.'
-});
+}));
 
-const forgotPasswordLimiter = createRateLimiter({
+const forgotPasswordLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 5,
   message: 'Too many password reset requests from this IP. Please try again in 15 minutes.'
-});
+}));
 
-const resetVerifyLimiter = createRateLimiter({
+const resetVerifyLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 20,
   message: 'Too many reset verification attempts from this IP. Please try again later.'
-});
+}));
 
-const resetPasswordLimiter = createRateLimiter({
+const resetPasswordLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: 'Too many password reset attempts from this IP. Please try again in 15 minutes.'
-});
+}));
 
 function setSessionCookie(req: Request, res: Response, token: string) {
   res.cookie('token', token, getSessionCookieOptions(req));
@@ -571,7 +581,7 @@ router.post('/logout', (req: Request, res: Response) => {
 });
 
 // Current Authenticated User Info
-router.get('/me', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.get('/me', apiIpLimiter, authenticateToken, userApiLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const user = await queryOne<any>(
       `SELECT id, username, display_name as displayName, email, phone_number as phoneNumber, area_code as areaCode,
@@ -614,7 +624,7 @@ router.get('/me', authenticateToken, async (req: AuthenticatedRequest, res: Resp
 });
 
 // Accept Updated Terms of Service & E911 Acknowledgment
-router.post('/accept-terms', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.post('/accept-terms', apiIpLimiter, authenticateToken, accountSecurityLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { acknowledgedE911 } = req.body || {};
     if (acknowledgedE911 !== true) {
@@ -646,7 +656,7 @@ router.post('/accept-terms', authenticateToken, async (req: AuthenticatedRequest
 });
 
 // Upload / Update User E2EE Public & Password-Wrapped Private Key Bundle
-router.put('/encryption-keys', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.put('/encryption-keys', apiIpLimiter, authenticateToken, accountSecurityLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
       encryptionPublicKey,
@@ -711,7 +721,7 @@ router.put('/encryption-keys', authenticateToken, async (req: AuthenticatedReque
 });
 
 // Save or Regenerate Account Voicemail Recovery Key Bundle
-router.put('/recovery-key', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.put('/recovery-key', apiIpLimiter, authenticateToken, accountSecurityLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { recoveryEncryptedPrivateKey, recoveryKeySalt } = req.body || {};
     if (!recoveryEncryptedPrivateKey || !recoveryKeySalt) {
@@ -732,14 +742,15 @@ router.put('/recovery-key', authenticateToken, async (req: AuthenticatedRequest,
   }
 });
 
-const sensitiveAccountLimiter = createRateLimiter({
+const sensitiveAccountLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 10,
+  scope: 'user', // runs after authenticateToken
   message: 'Too many account security attempts. Please try again later.'
-});
+}));
 
 // Change Password (verifies currentPassword, increments token_version, re-wraps or saves key bundle, issues fresh JWT)
-router.put('/change-password', authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
+router.put('/change-password', apiIpLimiter, authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
       currentPassword,
@@ -885,7 +896,7 @@ router.put('/change-password', authenticateToken, sensitiveAccountLimiter, async
 });
 
 // Update User Profile & DND Preferences
-router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.put('/profile', apiIpLimiter, authenticateToken, profileChangeLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
       displayName,
@@ -980,7 +991,7 @@ router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res:
 });
 
 // Self-Service Account Data Export (GDPR / CCPA Portability)
-router.get('/export-data', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+router.get('/export-data', apiIpLimiter, authenticateToken, exportDataLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user!.id;
 
@@ -1046,7 +1057,7 @@ router.get('/export-data', authenticateToken, async (req: AuthenticatedRequest, 
 });
 
 // Self-Service Account Deletion
-router.delete('/account', authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
+router.delete('/account', apiIpLimiter, authenticateToken, sensitiveAccountLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user!.id;
     const { password } = req.body || {};

@@ -1,56 +1,97 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
+import { ipKeyGenerator, Options } from 'express-rate-limit';
 
+/**
+ * Shared configuration for express-rate-limit.
+ *
+ * Route files create their limiters locally with `rateLimit(limiterOptions(...))`
+ * so every protected router visibly registers a limiter before its handlers.
+ */
 export interface RateLimiterOptions {
   windowMs: number;
   max: number;
   message?: string;
+  /** 'ip' (default): one bucket per client address. 'user': one bucket per authenticated user. */
+  scope?: 'ip' | 'user';
 }
 
-const MAX_RATE_LIMIT_IPS = 20_000;
+const DEFAULT_MESSAGE = 'Too many requests, please try again later.';
 
-export function createRateLimiter(options: RateLimiterOptions) {
-  const { windowMs, max, message = 'Too many requests, please try again later.' } = options;
-  const hits = new Map<string, number[]>();
+/** Client address key. IPv6 addresses are grouped by /56 so one host cannot rotate through its range. */
+export function clientIpKey(req: Request): string {
+  return ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
+}
 
-  const cleanupTimer = setInterval(() => {
-    const cutoff = Date.now() - windowMs;
-    for (const [ip, timestamps] of hits.entries()) {
-      const valid = timestamps.filter(ts => ts > cutoff);
-      if (valid.length === 0) {
-        hits.delete(ip);
-      } else {
-        hits.set(ip, valid);
-      }
-    }
-  }, Math.min(windowMs, 60_000));
-
-  if (typeof cleanupTimer.unref === 'function') {
-    cleanupTimer.unref();
+/**
+ * Key for authenticated routes: the authenticated user id (set by authenticateToken).
+ * Falls back to the client address when no user is attached to the request.
+ */
+export function authenticatedUserKey(req: Request): string {
+  const userId = (req as Request & { user?: { id?: unknown } }).user?.id;
+  if (typeof userId === 'number' || typeof userId === 'string') {
+    return `user:${userId}`;
   }
+  return `ip:${clientIpKey(req)}`;
+}
 
-  return (req: Request, res: Response, next: NextFunction) => {
-    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
-    const now = Date.now();
-    const cutoff = now - windowMs;
-
-    const existing = hits.get(ip) || [];
-    const recent = existing.filter(ts => ts > cutoff);
-
-    if (recent.length >= max) {
-      const oldestInWindow = recent[0] || now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({ error: message });
-    }
-
-    recent.push(now);
-    if (!hits.has(ip) && hits.size >= MAX_RATE_LIMIT_IPS) {
-      const oldestKey = hits.keys().next().value;
-      if (oldestKey !== undefined) {
-        hits.delete(oldestKey);
-      }
-    }
-    hits.set(ip, recent);
-    next();
+export function limiterOptions(options: RateLimiterOptions): Partial<Options> {
+  const { windowMs, max, message = DEFAULT_MESSAGE, scope = 'ip' } = options;
+  return {
+    windowMs,
+    limit: max,
+    standardHeaders: 'draft-6',
+    legacyHeaders: false,
+    keyGenerator: scope === 'user' ? authenticatedUserKey : clientIpKey,
+    handler: (_req: Request, res: Response) => {
+      res.status(429).json({ error: message });
+    },
+    // The deployment decides `trust proxy` at runtime (see tlsManagerService), so
+    // do not log the library's one-off proxy configuration warnings.
+    validate: { xForwardedForHeader: false, trustProxy: false }
   };
 }
+
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+
+/**
+ * Limits by route group. Authenticated routes are keyed per user (so users behind one
+ * NAT or reverse proxy do not share a budget); the per-IP tiers in front of them are
+ * deliberately generous and exist to bound unauthenticated floods.
+ *
+ * ESP32 devices talk to the server over the /ws/phone WebSocket (not limited here), to the
+ * firmware download endpoint (its own 30 / 15 min limiter, unchanged) and to /api/phone/enroll
+ * (30 / 15 min limiter, unchanged). They never call the authenticated REST routes below.
+ */
+export const RATE_LIMITS = {
+  /** In front of authenticateToken on every authenticated router: per client address. */
+  apiIp: { windowMs: MINUTE, max: 2000, scope: 'ip', message: 'Too many requests from this address. Please slow down.' },
+  /** Every authenticated route: per user. */
+  userApi: { windowMs: MINUTE, max: 600, scope: 'user', message: 'Too many requests. Please slow down.' },
+  /** Admin routes (per admin user). */
+  adminApi: { windowMs: MINUTE, max: 600, scope: 'user', message: 'Too many admin requests. Please slow down.' },
+  /** Branding images, hashed assets and the SPA shell: per client address. */
+  staticIp: { windowMs: MINUTE, max: 1200, scope: 'ip', message: 'Too many requests. Please slow down.' },
+  /** Unauthenticated firmware version lookup: per client address. */
+  publicInfoIp: { windowMs: MINUTE, max: 120, scope: 'ip', message: 'Too many requests. Please slow down.' },
+  /** Profile edits (per user). */
+  profileChange: { windowMs: 15 * MINUTE, max: 20, scope: 'user', message: 'Too many profile changes. Please try again later.' },
+  /** Encryption-key, recovery-key and terms updates (per user). */
+  accountSecurity: { windowMs: 15 * MINUTE, max: 30, scope: 'user', message: 'Too many account security requests. Please try again later.' },
+  /** Full account data export (per user). */
+  exportData: { windowMs: HOUR, max: 10, scope: 'user', message: 'Too many data export requests. Please try again later.' },
+  /** Voicemail greeting upload / reset (per user). */
+  greetingUpload: { windowMs: 15 * MINUTE, max: 30, scope: 'user', message: 'Too many greeting changes. Please try again later.' },
+  /** Backup create / download / delete (per admin). */
+  adminBackupOps: { windowMs: 15 * MINUTE, max: 30, scope: 'user', message: 'Too many backup requests. Please try again later.' },
+  /** Backup restore (per admin). */
+  adminBackupRestore: { windowMs: HOUR, max: 5, scope: 'user', message: 'Too many restore attempts. Please try again later.' },
+  /** System wipe and restart (per admin). */
+  adminDestructive: { windowMs: HOUR, max: 5, scope: 'user', message: 'Too many system operations. Please try again later.' },
+  /** Firmware binary upload (per admin). */
+  adminFirmwareUpload: { windowMs: HOUR, max: 20, scope: 'user', message: 'Too many firmware uploads. Please try again later.' },
+  /** Deleting user accounts (per admin). */
+  adminUserDelete: { windowMs: 15 * MINUTE, max: 60, scope: 'user', message: 'Too many account deletions. Please try again later.' },
+  /** Applying software updates (per admin). */
+  adminUpdateApply: { windowMs: HOUR, max: 10, scope: 'user', message: 'Too many update requests. Please try again later.' }
+} as const satisfies Record<string, RateLimiterOptions>;

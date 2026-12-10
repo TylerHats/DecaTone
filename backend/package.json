@@ -8,13 +8,14 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
-    "test": "npx tsx src/tests/test_telephony_suite.ts && npx tsx src/tests/test_system_management.ts"
+    "test": "npx tsx src/tests/test_telephony_suite.ts && npx tsx src/tests/test_system_management.ts && npx tsx src/tests/test_rate_limiting.ts"
   },
   "dependencies": {
     "acme-client": "^5.4.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "express": "^4.22.3",
+    "express-rate-limit": "^8.7.6",
     "jsonwebtoken": "^9.0.2",
     "kokoro-js": "^1.2.1",
     "mqtt": "^5.17.0",

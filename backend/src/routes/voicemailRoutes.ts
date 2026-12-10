@@ -1,3 +1,5 @@
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { Router, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -8,7 +10,12 @@ import { authenticateToken, AuthenticatedRequest } from '../middleware/authMiddl
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 
 const router = Router();
-router.use(authenticateToken);
+
+const apiIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.apiIp));
+const userApiLimiter = rateLimit(limiterOptions(RATE_LIMITS.userApi));
+const greetingChangeLimiter = rateLimit(limiterOptions(RATE_LIMITS.greetingUpload));
+
+router.use(apiIpLimiter, authenticateToken, userApiLimiter);
 
 ensureDirectories();
 
@@ -364,7 +371,7 @@ router.delete('/:id', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 // Upload Custom Greeting (validates .wav extension/MIME + RIFF....WAVE magic header)
-router.post('/greeting/upload', (req: AuthenticatedRequest, res: Response) => {
+router.post('/greeting/upload', greetingChangeLimiter, (req: AuthenticatedRequest, res: Response) => {
   upload.single('audio')(req, res, async (uploadErr: any) => {
     if (uploadErr) {
       return res.status(400).json({ error: uploadErr.message || 'Invalid greeting upload' });
@@ -411,7 +418,7 @@ router.post('/greeting/upload', (req: AuthenticatedRequest, res: Response) => {
 });
 
 // Reset Greeting to Default
-router.post('/greeting/reset', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/greeting/reset', greetingChangeLimiter, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const existing = await queryOne<any>('SELECT audio_url FROM voicemail_greetings WHERE user_id = ?', [req.user!.id]);
     if (existing && existing.audio_url && !String(existing.audio_url).startsWith('data:')) {

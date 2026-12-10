@@ -1,10 +1,16 @@
+import rateLimit from 'express-rate-limit';
+import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { Router, Response } from 'express';
 import { execute, query, queryOne } from '../db/connection';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/authMiddleware';
 import { resolveUserByDialedNumber } from '../services/phoneAllocationService';
 
 const router = Router();
-router.use(authenticateToken);
+
+const apiIpLimiter = rateLimit(limiterOptions(RATE_LIMITS.apiIp));
+const userApiLimiter = rateLimit(limiterOptions(RATE_LIMITS.userApi));
+
+router.use(apiIpLimiter, authenticateToken, userApiLimiter);
 
 // List Accepted Friends (joined with directional friend_preferences + live online status)
 router.get('/', async (req: AuthenticatedRequest, res: Response) => {
