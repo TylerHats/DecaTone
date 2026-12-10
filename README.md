@@ -61,7 +61,7 @@
 - **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
-- **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend with Web-UI-configurable `trust_proxy` (`false` by default) for Nginx Proxy Manager, Caddy, or Traefik termination.
+- **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing by default), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
 - **Automatic Let's Encrypt (`acme` mode)**: Built-in ACME HTTP-01 challenge responder (running on non-root port `8080` with `cap_net_bind_service` set at build time), automated certificate renewal, and live HTTPS certificate hot-reload for bare-metal / direct internet hosts.
 - **Private LAN Root CA (`local_ca` mode)**: Built-in internal X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, positive 63-bit serials, 365-day leaf certificates, and explicit ESP32-S3 Setup Portal CA pinning.
 
@@ -162,7 +162,7 @@ Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-sli
 
 ### 2. Initial Setup Wizard & Unified TLS
 1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Piper** default or **Kokoro Neural ONNX** downloaded on demand) and saving your **Account Recovery Key**.
-2. Open **Admin Center → Networking & TLS** to stay in Reverse Proxy mode (and configure `trust_proxy` dynamically), enable automatic Let's Encrypt ACME HTTP-01 TLS, or initialize the Private LAN Root CA (`local_ca`) and download `decatone-local-ca.crt`. For manual bare-host Certbot setup, `sudo ./setup-ssl.sh` is also available.
+2. Open **Admin Center → Networking & TLS** to stay in Reverse Proxy mode (change the trusted proxy addresses and re-run **Test proxy setup**; see [docs/reverse-proxy.md](docs/reverse-proxy.md)), enable automatic Let's Encrypt ACME HTTP-01 TLS, or initialize the Private LAN Root CA (`local_ca`) and download `decatone-local-ca.crt`. For manual bare-host Certbot setup, `sudo ./setup-ssl.sh` is also available.
 
 ### 3. Environment Variable Reference
 
@@ -178,8 +178,8 @@ All variables are **optional**. Set them in a `.env` file next to `docker-compos
 | `PUBLIC_BASE_URL` | derived | Absolute public URL (`http://` or `https://`, e.g. `https://phone.example.com`) used when DecaTone builds links in emails (welcome, password reset, voicemail notification, test email). Overrides the `public_base_url` system setting. When unset, DecaTone falls back to the saved setting, the ACME domain, then a validated `Host` header (see `ALLOWED_HOSTS`), and finally `http://localhost:PORT`. **Set this when running behind a reverse proxy.** |
 | `ALLOWED_HOSTS` | _(empty)_ | Comma-separated extra hostnames/IPs (ports ignored) that are trusted in the `Host` header when building public URLs. Always trusted: `localhost`, `127.0.0.1`, `::1`, the machine hostname (and `<hostname>.local`), the host's non-internal interface IPs, the ACME domain and Local CA hosts. Untrusted `Host` headers are ignored and logged. |
 | `CORS_ORIGIN` | _(empty = same-origin only)_ | Comma-separated allowed browser/WebSocket origins, e.g. `https://phone.example.com`. A literal `*` is ignored (cookie auth requires explicit origins). Hostnames listed here are also added to the trusted-host list. |
-| `TRUST_PROXY` | _(empty)_ | Express `trust proxy` setting: `1`, a hop count, `true`/`false`, or trusted proxy IPs/CIDRs. Set when behind Nginx/Traefik/Caddy. Overrides the value saved in Admin Center. |
-| `COOKIE_SECURE` | auto | `true` / `false` forces the `Secure` flag on the session cookie. Auto-detected from the request when unset (needs `TRUST_PROXY` when TLS terminates at a proxy). |
+| `TRUST_PROXY` | _(empty)_ | Trusted reverse proxies: IPs/CIDRs and the presets `loopback`, `uniquelocal`, `linklocal` (e.g. `172.18.0.0/16` or `loopback, uniquelocal`), `false`, or a hop count `1`-`10` (legacy, not recommended). Overrides the value saved in the setup wizard / Admin Center; an invalid value is logged and treated as `false`. See [docs/reverse-proxy.md](docs/reverse-proxy.md). |
+| `COOKIE_SECURE` | auto | `true` / `false` forces the `Secure` flag on the session cookie. Auto-detected from the request when unset (needs the proxy to be trusted when TLS terminates at a proxy). |
 | `TLS_MODE` | _(empty)_ | `proxy`, `acme` or `local_ca`. When set, it locks the mode (the Admin Center selector is read-only). When unset the saved setting is used (default `proxy`). |
 | `ACME_HTTP_PORT` | `80` (`8080` in the Docker image) | Port for the built-in ACME HTTP-01 challenge listener. In Docker publish it with `-p 80:8080`. |
 | `SSL_CERT` / `SSL_KEY` | _(empty)_ | Paths to a PEM certificate and private key (both required and readable) for native HTTPS termination. When both exist they take precedence over ACME / Local CA credentials. |
@@ -195,7 +195,8 @@ JWT_SECRET=<64+ random hex characters>
 PUBLIC_BASE_URL=https://phone.example.com
 ALLOWED_HOSTS=phone.example.com
 CORS_ORIGIN=https://phone.example.com
-TRUST_PROXY=1
+# Address(es) of your reverse proxy; run "Test proxy setup" in Admin Center to confirm
+TRUST_PROXY=172.18.0.0/16
 ```
 
 ---
@@ -220,6 +221,7 @@ Full guides are maintained in the **[DecaTone GitHub Wiki](https://github.com/Ty
 - **[Hardware Wiring & Pinouts](https://github.com/TylerHats/DecaTone/wiki/Hardware-Wiring-and-Pinouts)**
 - **[Firmware Flashing & Setup](https://github.com/TylerHats/DecaTone/wiki/Firmware-Flashing-and-Setup)**
 - **[Backend, TLS & Docker Deployment](https://github.com/TylerHats/DecaTone/wiki/Backend-and-Docker-Deployment)**
+- **[Reverse Proxy Setup (Nginx, Caddy, Traefik)](docs/reverse-proxy.md)** (in this repository)
 - **[Phone Numbering & Routing](https://github.com/TylerHats/DecaTone/wiki/Phone-Numbering-and-Routing)**
 - **[Audio Normalization & Bell Ringer Tuning](https://github.com/TylerHats/DecaTone/wiki/Audio-and-Bell-Ringer-Tuning)**
 - **[User & Admin Operations Guide](https://github.com/TylerHats/DecaTone/wiki/User-and-Admin-Guide)**

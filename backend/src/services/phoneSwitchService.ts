@@ -5,6 +5,7 @@ import path from 'path';
 import { execute, query, queryOne } from '../db/connection';
 import { GREETINGS_DIR, VOICEMAILS_DIR, ensureDirectories } from '../config/paths';
 import { getSafePublicBaseUrl } from '../config/secrets';
+import { resolveClientAddress, resolveProtocol, TrustFn } from '../config/proxyTrust';
 import { SAFETY_WORDS, computePublicKeyFingerprint, formatSafetyWordsFromIndices, verifyEcdsaP256Signature } from '../config/safetyWords';
 import { isValidP256UncompressedPublicKey, authenticateWebSocketRequest, AuthenticatedUser } from '../middleware/authMiddleware';
 import { serviceLinesService } from './serviceLinesService';
@@ -165,7 +166,8 @@ export class PhoneSwitchService {
   private offHookInactivityTimers: Map<string, { stage1Timer?: NodeJS.Timeout; stage2Timer?: NodeJS.Timeout }> = new Map();
   private unpairedRegistrationTracker: Map<string, { count: number; resetAt: number }> = new Map();
   private readonly MAX_UNPAIRED_ENROLLMENTS_PER_IP_HOUR = 30;
-  private trustProxyGetter: () => boolean = () => false;
+  private trustFnGetter: () => TrustFn = () => () => false;
+  private extraUpgradeHandlers = new Map<string, (request: any, socket: any, head: any) => void>();
   private cachedTimezone: string | null = null;
 
   constructor() {
@@ -177,8 +179,37 @@ export class PhoneSwitchService {
     console.log('☎️  DecaTone Phone Switchboard Service Initialized on /ws/phone');
   }
 
-  public setTrustProxyGetter(getter: () => boolean): void {
-    this.trustProxyGetter = getter;
+  /** Supplies Express' compiled `trust proxy fn` so WebSocket upgrades resolve addresses exactly like req.ip. */
+  public setTrustFnGetter(getter: () => TrustFn): void {
+    this.trustFnGetter = getter;
+  }
+
+  /** Registers a handler for another WebSocket path on the shared HTTP server (e.g. the proxy setup test). */
+  public registerUpgradeHandler(pathname: string, handler: (request: any, socket: any, head: any) => void): void {
+    this.extraUpgradeHandlers.set(pathname, handler);
+  }
+
+  /** Same-origin check applied to browser WebSocket upgrades in production. */
+  public isWebSocketOriginAllowed(request: any, trustOverride?: TrustFn): boolean {
+    const origin = request.headers.origin;
+    if (!origin || process.env.NODE_ENV !== 'production') return true;
+    const allowedOrigins = new Set(
+      (process.env.CORS_ORIGIN || '')
+        .split(',')
+        .map((o: string) => o.trim())
+        .filter((o: string) => o && o !== '*')
+    );
+    if (allowedOrigins.has(origin)) return true;
+    try {
+      const originUrl = new URL(origin);
+      const originHost = originUrl.host.toLowerCase();
+      const reqHost = String(request.headers.host || '').toLowerCase();
+      // X-Forwarded-Proto is only believed from a trusted immediate peer (same rule as req.protocol).
+      const expectedOriginProto = resolveProtocol(request, trustOverride || this.trustFnGetter()) === 'https' ? 'https:' : 'http:';
+      return Boolean(reqHost && originHost === reqHost && originUrl.protocol === expectedOriginProto);
+    } catch {
+      return false;
+    }
   }
 
   public async reloadTimezoneCache(): Promise<void> {
@@ -4390,9 +4421,9 @@ export class PhoneSwitchService {
   }
 
   public handleWebSocketConnection(ws: WebSocket, req: any) {
-    const trustProxyEnabled = this.trustProxyGetter();
-    const forwardedIp = trustProxyEnabled ? req.headers['x-forwarded-for']?.toString().split(',')[0].trim() : '';
-    const ip = forwardedIp || req.socket.remoteAddress || '127.0.0.1';
+    // Resolve the client address like Express' req.ip: X-Forwarded-For is only walked through trusted
+    // proxies, so a client cannot spoof its address by sending the header itself.
+    const ip = resolveClientAddress(req, this.trustFnGetter()) || '127.0.0.1';
     const wsAuthUser: AuthenticatedUser | null = req.wsAuthUser || null;
     const wsChallengeNonce = crypto.randomBytes(16).toString('hex');
     let registeredDeviceId: string | null = null;
@@ -4463,40 +4494,21 @@ export class PhoneSwitchService {
     server.on('upgrade', async (request: any, socket: any, head: any) => {
       try {
         const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+        const extraHandler = this.extraUpgradeHandlers.get(pathname);
+        if (extraHandler) {
+          extraHandler(request, socket, head);
+          return;
+        }
         if (pathname !== '/ws/phone') {
           socket.destroy();
           return;
         }
 
-        // Validate Origin header when provided (allows hardware clients with no Origin and dev origins)
-        const origin = request.headers.origin;
-        if (origin && process.env.NODE_ENV === 'production') {
-          const allowedOrigins = new Set(
-            (process.env.CORS_ORIGIN || '')
-              .split(',')
-              .map((o) => o.trim())
-              .filter((o) => o && o !== '*')
-          );
-          let originAllowed = allowedOrigins.has(origin);
-          if (!originAllowed) {
-            try {
-              const originUrl = new URL(origin);
-              const originHost = originUrl.host.toLowerCase();
-              const reqHost = String(request.headers.host || '').toLowerCase();
-              const trustProxy = this.trustProxyGetter();
-              const fwdProto = trustProxy ? String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
-              const isTls = fwdProto ? fwdProto === 'https' : Boolean(request.socket?.encrypted);
-              const expectedOriginProto = isTls ? 'https:' : 'http:';
-              if (reqHost && originHost === reqHost && originUrl.protocol === expectedOriginProto) {
-                originAllowed = true;
-              }
-            } catch {}
-          }
-          if (!originAllowed) {
-            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-            socket.destroy();
-            return;
-          }
+        // Validate Origin header when provided (hardware clients send no Origin)
+        if (!this.isWebSocketOriginAllowed(request)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
         }
 
         const wsAuthUser = await authenticateWebSocketRequest(request);

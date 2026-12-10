@@ -23,6 +23,8 @@ import { initBackupScheduler } from './services/backupScheduler';
 import { initAutoUpdateScheduler } from './services/autoUpdateScheduler';
 import { homeAssistantMqttService } from './services/homeAssistantMqttService';
 import { tlsManagerService } from './services/tlsManagerService';
+import { registerProxyCheckWebSocket } from './services/proxyCheckService';
+import { noteForwardingHeaders } from './config/proxyTrust';
 import {
   ensureOtaSigningKeypair,
   getCachedFirmwareSha256,
@@ -46,9 +48,17 @@ const PORT = process.env.PORT || 4000;
 ensureDirectories();
 tlsManagerService.bindApp(app);
 
-// Default trust_proxy to false until DB settings load (prevents X-Forwarded-For spoofing on direct Docker/host)
-app.set('trust proxy', tlsManagerService.applyTrustProxy ? false : false);
-phoneSwitchService.setTrustProxyGetter(() => Boolean(app.get('trust proxy')));
+// Default trust proxy to false until settings load (prevents X-Forwarded-For spoofing on direct Docker/host).
+// tlsManagerService.applyTrustProxy() then applies TRUST_PROXY / the Admin Center value, and re-applies it on change.
+app.set('trust proxy', false);
+phoneSwitchService.setTrustFnGetter(() => app.get('trust proxy fn'));
+registerProxyCheckWebSocket(app);
+
+// Note forwarding headers that arrive from an untrusted peer (they are ignored; the admin is told why).
+app.use((req, _res, next) => {
+  noteForwardingHeaders(req, app.get('trust proxy fn'));
+  next();
+});
 
 // Baseline Security Headers
 app.use((_req, res, next) => {
@@ -257,15 +267,17 @@ app.get(['/manifest.json', '/api/manifest.json'], async (_req, res) => {
 
 // Health Check with Reverse Proxy & Protocol Diagnostic Info
 app.get('/api/health', (req, res) => {
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  // req.protocol only honours X-Forwarded-Proto from a trusted proxy.
+  const protocol = req.protocol;
   const host = req.headers.host;
+  const peerTrusted = Boolean(app.get('trust proxy fn')(req.socket.remoteAddress || '', 0));
 
   res.json({
     status: 'ok',
     service: 'DecaTone Backend API & Telephone Switchboard',
     detectedProtocol: protocol,
     detectedHost: host,
-    isBehindProxy: !!req.headers['x-forwarded-proto'],
+    isBehindProxy: peerTrusted && Boolean(req.headers['x-forwarded-for'] || req.headers['x-forwarded-proto']),
     timestamp: new Date()
   });
 });
