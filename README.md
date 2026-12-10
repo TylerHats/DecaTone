@@ -58,7 +58,7 @@
 - **Intelligent Power Scaling**: Automatic CPU frequency scaling (`80MHz` on-hook idle → `240MHz` active telephony) and Wi-Fi modem sleep minimize standby heat.
 
 ### 🗣️ Dual Local Offline Neural TTS Engine (Piper & Optional Kokoro)
-- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-slim` glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
+- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
 - **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend with Web-UI-configurable `trust_proxy` (`false` by default) for Nginx Proxy Manager, Caddy, or Traefik termination.
@@ -154,13 +154,47 @@ cd DecaTone
 ./install.sh
 ```
 
-Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-slim`):
+Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-slim` (Debian 13)):
 - **`tylerhats/decatone:1.4.0`** (Pinned Release)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 
 ### 2. Initial Setup Wizard & Unified TLS
 1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Piper** default or **Kokoro Neural ONNX** downloaded on demand) and saving your **Account Recovery Key**.
 2. Open **Admin Center → Networking & TLS** to stay in Reverse Proxy mode (and configure `trust_proxy` dynamically), enable automatic Let's Encrypt ACME HTTP-01 TLS, or initialize the Private LAN Root CA (`local_ca`) and download `decatone-local-ca.crt`. For manual bare-host Certbot setup, `sudo ./setup-ssl.sh` is also available.
+
+### 3. Environment Variable Reference
+
+All variables are **optional**. Set them in a `.env` file next to `docker-compose.yml` (Compose passes the ones listed in its `environment:` block through) or add them to the `environment:` block yourself. Several of these can also be changed at runtime in **Admin Center → Networking & TLS** / **System Settings**; where both exist, the environment variable wins (or is noted below).
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `JWT_SECRET` | auto-generated | Session-signing secret (min. 32 chars). If `data/jwt.secret` already exists it takes priority; otherwise this value is used, and if unset/insecure a random 512-bit secret is generated and saved to `data/jwt.secret`. `install.sh` writes one to `.env` for you. |
+| `PORT` | `4000` | Port the HTTP (or native HTTPS) server listens on. |
+| `NODE_ENV` | `production` in Docker | When `production`, WebSocket upgrade `Origin` headers must match `CORS_ORIGIN` or the request's own host (same-origin); clients that send no `Origin` (e.g. the ESP32 firmware) are allowed. |
+| `DATA_DIR` | `backend/data` (`/app/backend/data` in Docker) | SQLite database, `jwt.secret`, firmware, branding, TLS material, TTS models, backups. Keep on a persistent volume. |
+| `UPLOADS_DIR` | `backend/uploads` (`/app/backend/uploads` in Docker) | Voicemails and greetings. Keep on a persistent volume. |
+| `PUBLIC_BASE_URL` | derived | Absolute public URL (`http://` or `https://`, e.g. `https://phone.example.com`) used when DecaTone builds links in emails (welcome, password reset, voicemail notification, test email). Overrides the `public_base_url` system setting. When unset, DecaTone falls back to the saved setting, the ACME domain, then a validated `Host` header (see `ALLOWED_HOSTS`), and finally `http://localhost:PORT`. **Set this when running behind a reverse proxy.** |
+| `ALLOWED_HOSTS` | _(empty)_ | Comma-separated extra hostnames/IPs (ports ignored) that are trusted in the `Host` header when building public URLs. Always trusted: `localhost`, `127.0.0.1`, `::1`, the machine hostname (and `<hostname>.local`), the host's non-internal interface IPs, the ACME domain and Local CA hosts. Untrusted `Host` headers are ignored and logged. |
+| `CORS_ORIGIN` | _(empty = same-origin only)_ | Comma-separated allowed browser/WebSocket origins, e.g. `https://phone.example.com`. A literal `*` is ignored (cookie auth requires explicit origins). Hostnames listed here are also added to the trusted-host list. |
+| `TRUST_PROXY` | _(empty)_ | Express `trust proxy` setting: `1`, a hop count, `true`/`false`, or trusted proxy IPs/CIDRs. Set when behind Nginx/Traefik/Caddy. Overrides the value saved in Admin Center. |
+| `COOKIE_SECURE` | auto | `true` / `false` forces the `Secure` flag on the session cookie. Auto-detected from the request when unset (needs `TRUST_PROXY` when TLS terminates at a proxy). |
+| `TLS_MODE` | _(empty)_ | `proxy`, `acme` or `local_ca`. When set, it locks the mode (the Admin Center selector is read-only). When unset the saved setting is used (default `proxy`). |
+| `ACME_HTTP_PORT` | `80` (`8080` in the Docker image) | Port for the built-in ACME HTTP-01 challenge listener. In Docker publish it with `-p 80:8080`. |
+| `SSL_CERT` / `SSL_KEY` | _(empty)_ | Paths to a PEM certificate and private key (both required and readable) for native HTTPS termination. When both exist they take precedence over ACME / Local CA credentials. |
+| `HTTPS_PORT` | `443` | Only used when validating the `Host` header port while building public URLs: `Host: name:<HTTPS_PORT>` is accepted in addition to `80`, `443` and `PORT`. It does not change the listening port (use `PORT`). Set it if your external HTTPS port is not 443. |
+| `SMTP_ALLOW_SELF_SIGNED` | `false` | Fallback for **Allow self-signed SMTP certificate** (`true`/`false`) when the setting has not been saved in Admin Center. Only enable for trusted internal mail servers. Other SMTP settings (host, port, user, password, from) are configured in Admin Center, not by environment variable. |
+| `PIPER_SHA256_X64` / `PIPER_SHA256_ARM64` | pinned hashes | Expected SHA-256 of the Piper TTS release archive downloaded on demand. Override only if you pin a different Piper build. |
+| `IS_DOCKER` / `DOCKER_CONTAINER` | auto | Set either to `true` to force "running in Docker" detection (which disables the automatic in-app server updater). `/.dockerenv` is detected automatically. |
+
+Example `.env`:
+
+```bash
+JWT_SECRET=<64+ random hex characters>
+PUBLIC_BASE_URL=https://phone.example.com
+ALLOWED_HOSTS=phone.example.com
+CORS_ORIGIN=https://phone.example.com
+TRUST_PROXY=1
+```
 
 ---
 
