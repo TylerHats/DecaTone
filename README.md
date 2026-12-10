@@ -158,6 +158,8 @@ Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-sli
 - **`tylerhats/decatone:1.4.0`** (Pinned Release)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 
+> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub as `tylerhats/decatone:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
+
 ### 2. Initial Setup Wizard & Unified TLS
 1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Piper** default or **Kokoro Neural ONNX** downloaded on demand) and saving your **Account Recovery Key**.
 2. Open **Admin Center → Networking & TLS** to stay in Reverse Proxy mode (and configure `trust_proxy` dynamically), enable automatic Let's Encrypt ACME HTTP-01 TLS, or initialize the Private LAN Root CA (`local_ca`) and download `decatone-local-ca.crt`. For manual bare-host Certbot setup, `sudo ./setup-ssl.sh` is also available.
