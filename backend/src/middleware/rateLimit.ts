@@ -17,8 +17,26 @@ export interface RateLimiterOptions {
 
 const DEFAULT_MESSAGE = 'Too many requests, please try again later.';
 
-/** Client address key. IPv6 addresses are grouped by /56 so one host cannot rotate through its range. */
+let permissiveTrustLogged = false;
+
+/**
+ * Client address key. IPv6 addresses are grouped by /56 so one host cannot rotate through its range.
+ *
+ * req.ip honours X-Forwarded-For only through the proxies trusted by the `trust proxy` setting
+ * (see config/proxyTrust.ts), so behind a configured proxy each client gets its own bucket and a
+ * client cannot pick its own key by sending the header. Because this custom key generator replaces
+ * express-rate-limit's default one, the library's own trust proxy checks don't run here; the same
+ * guarantees are enforced instead: Express' permissive `true` is refused (it would let anyone choose
+ * their key) and untrusted X-Forwarded-For headers are reported by noteForwardingHeaders().
+ */
 export function clientIpKey(req: Request): string {
+  if (req.app?.get('trust proxy') === true) {
+    if (!permissiveTrustLogged) {
+      permissiveTrustLogged = true;
+      console.error("[RateLimit] 'trust proxy' is true, which lets any client choose its address. Using the socket address instead.");
+    }
+    return ipKeyGenerator(req.socket?.remoteAddress || 'unknown');
+  }
   return ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
 }
 
@@ -44,10 +62,7 @@ export function limiterOptions(options: RateLimiterOptions): Partial<Options> {
     keyGenerator: scope === 'user' ? authenticatedUserKey : clientIpKey,
     handler: (_req: Request, res: Response) => {
       res.status(429).json({ error: message });
-    },
-    // The deployment decides `trust proxy` at runtime (see tlsManagerService), so
-    // do not log the library's one-off proxy configuration warnings.
-    validate: { xForwardedForHeader: false, trustProxy: false }
+    }
   };
 }
 
@@ -92,6 +107,8 @@ export const RATE_LIMITS = {
   adminFirmwareUpload: { windowMs: HOUR, max: 20, scope: 'user', message: 'Too many firmware uploads. Please try again later.' },
   /** Deleting user accounts (per admin). */
   adminUserDelete: { windowMs: 15 * MINUTE, max: 60, scope: 'user', message: 'Too many account deletions. Please try again later.' },
+  /** "Test proxy setup" diagnostics (per admin). */
+  adminProxyCheck: { windowMs: 15 * MINUTE, max: 60, scope: 'user', message: 'Too many proxy test requests. Please wait a few minutes.' },
   /** Applying software updates (per admin). */
   adminUpdateApply: { windowMs: HOUR, max: 10, scope: 'user', message: 'Too many update requests. Please try again later.' }
 } as const satisfies Record<string, RateLimiterOptions>;

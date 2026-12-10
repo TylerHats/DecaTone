@@ -11,7 +11,9 @@ import { limiterOptions, RATE_LIMITS } from '../middleware/rateLimit';
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { isReservedNumberOrPrefix } from '../services/phoneAllocationService';
 import { TtsAudioService, TtsEngineType } from '../services/ttsAudioService';
-import { tlsManagerService, TlsMode } from '../services/tlsManagerService';
+import { tlsManagerService, TlsMode, validatePublicBaseUrl } from '../services/tlsManagerService';
+import { proxyCheckHttpHandler } from '../services/proxyCheckService';
+import { parseTrustProxySetting, SUGGESTED_TRUSTED_PROXIES } from '../config/proxyTrust';
 
 const router = Router();
 
@@ -27,6 +29,12 @@ const setupTtsLimiter = rateLimit(limiterOptions({
   windowMs: 15 * 60 * 1000,
   max: 30,
   message: 'Too many setup voice preview requests. Please wait a moment.'
+}));
+
+const setupProxyCheckLimiter = rateLimit(limiterOptions({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: 'Too many proxy test requests. Please wait a few minutes.'
 }));
 
 const OOBE_SAMPLE_PHRASE = 'Welcome to DecaTone. Your vintage rotary telephone switchboard is ready.';
@@ -45,7 +53,16 @@ router.get('/status', async (_req: Request, res: Response) => {
       setupRequired: !initialized,
       initialized,
       ttsEngine: tts.configuredEngine,
-      ttsVoice: tts.selectedVoice
+      ttsVoice: tts.selectedVoice,
+      ...(initialized
+        ? {}
+        : {
+            proxy: {
+              trustProxyEnvLocked: (process.env.TRUST_PROXY ?? '').trim().length > 0,
+              publicBaseUrlEnvLocked: (process.env.PUBLIC_BASE_URL ?? '').trim().length > 0,
+              suggested: SUGGESTED_TRUSTED_PROXIES
+            }
+          })
     });
   } catch {
     return res.status(500).json({ error: 'Failed to check setup status' });
@@ -106,6 +123,9 @@ router.post('/tts/preview', setupTtsLimiter, async (req: Request, res: Response)
   }
 });
 
+// OOBE "Test proxy setup": what the server sees for this request (disabled once initialized)
+router.get('/proxy-check', setupProxyCheckLimiter, proxyCheckHttpHandler('setup'));
+
 // Initialize system with first Master Admin account, dial plan, TTS choice, TLS mode, and E2EE + Recovery key bundles
 router.post('/initialize', setupRateLimiter, async (req: Request, res: Response) => {
   if (setupInitializing) {
@@ -140,11 +160,22 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
       ttsVoice,
       tlsMode,
       trustProxy,
+      publicBaseUrl,
       acmeDomain,
       acmeEmail,
       acmeStaging,
       localCaHosts
     } = req.body;
+
+    if (trustProxy !== undefined && trustProxy !== true) {
+      const parsedTrust = parseTrustProxySetting(trustProxy);
+      if (!parsedTrust.ok) {
+        return res.status(400).json({ error: parsedTrust.error });
+      }
+    }
+    if (publicBaseUrl !== undefined && !validatePublicBaseUrl(publicBaseUrl).ok) {
+      return res.status(400).json({ error: validatePublicBaseUrl(publicBaseUrl).error });
+    }
 
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required' });
@@ -213,13 +244,14 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     }
 
     let tlsStatus: any = null;
-    if (tlsMode || trustProxy !== undefined || acmeDomain || localCaHosts) {
+    if (tlsMode || trustProxy !== undefined || publicBaseUrl !== undefined || acmeDomain || localCaHosts) {
       const safeTlsMode: TlsMode | undefined =
         tlsMode === 'acme' || tlsMode === 'local_ca' || tlsMode === 'proxy' ? tlsMode : undefined;
       try {
         tlsStatus = await tlsManagerService.updateConfig({
           mode: safeTlsMode,
           trustProxy,
+          publicBaseUrl,
           acmeDomain,
           acmeEmail,
           acmeStaging: Boolean(acmeStaging),

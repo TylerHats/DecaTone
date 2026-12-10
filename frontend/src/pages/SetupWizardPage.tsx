@@ -16,6 +16,7 @@ import { useBranding } from '../context/BrandingContext';
 import { LegalModal, LegalTabType } from '../components/LegalModal';
 import { clearUnlockedKey, generateRecoveryKey, generateUserKeyBundle } from '../services/e2eeCrypto';
 import { copyToClipboard } from '../utils/clipboard';
+import { ReverseProxySetup, ReverseProxyValue, trustValueFor } from '../components/ReverseProxySetup';
 
 interface SetupWizardPageProps {
   onSetupComplete?: () => void;
@@ -63,7 +64,8 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
 
   // Networking & TLS OOBE choices
   const [tlsMode, setTlsMode] = useState<'proxy' | 'acme' | 'local_ca'>('proxy');
-  const [trustProxy, setTrustProxy] = useState(false);
+  const [proxySetup, setProxySetup] = useState<ReverseProxyValue>({ behindProxy: false, trustedProxies: '', publicBaseUrl: '' });
+  const [proxyEnv, setProxyEnv] = useState<{ trustProxyEnvLocked?: boolean; publicBaseUrlEnvLocked?: boolean; suggested?: string }>({});
   const [acmeDomain, setAcmeDomain] = useState('');
   const [acmeEmail, setAcmeEmail] = useState('');
   const [acmeStaging, setAcmeStaging] = useState(false);
@@ -103,6 +105,12 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
 
   useEffect(() => {
     void fetchOobeTtsStatus();
+    fetch('/api/setup/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.proxy) setProxyEnv(d.proxy);
+      })
+      .catch(() => {});
   }, []);
 
   // Poll progress while an on-demand TTS download is running
@@ -249,7 +257,8 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
           ttsEngine,
           ttsVoice,
           tlsMode,
-          trustProxy,
+          ...(tlsMode === 'proxy' && !proxyEnv.trustProxyEnvLocked ? { trustProxy: trustValueFor(proxySetup) } : {}),
+          ...(!proxyEnv.publicBaseUrlEnvLocked && proxySetup.publicBaseUrl.trim() ? { publicBaseUrl: proxySetup.publicBaseUrl.trim() } : {}),
           acmeDomain: acmeDomain.trim() || undefined,
           acmeEmail: acmeEmail.trim() || undefined,
           acmeStaging,
@@ -707,27 +716,14 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
             </div>
 
             {tlsMode === 'proxy' && (
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.6rem',
-                  fontSize: '0.82rem',
-                  color: 'var(--text-muted)',
-                  marginBottom: '0.85rem',
-                  cursor: 'pointer'
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={trustProxy}
-                  onChange={(e) => setTrustProxy(e.target.checked)}
-                  style={{ width: '16px', height: '16px', accentColor: 'var(--accent-cyan)' }}
-                />
-                <span>
-                  <strong style={{ color: '#fff' }}>Trust Reverse Proxy Headers</strong> (default OFF; turn ON if placed behind Nginx/Traefik/Caddy so HTTPS cookies and client IP limits work properly)
-                </span>
-              </label>
+              <ReverseProxySetup
+                value={proxySetup}
+                onChange={setProxySetup}
+                checkEndpoint="/api/setup/proxy-check"
+                trustEnvLocked={proxyEnv.trustProxyEnvLocked}
+                publicUrlEnvLocked={proxyEnv.publicBaseUrlEnvLocked}
+                suggested={proxyEnv.suggested}
+              />
             )}
 
             {tlsMode === 'acme' && (

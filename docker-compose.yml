@@ -12,8 +12,8 @@ services:
       - PORT=4000
       - NODE_ENV=production
       - JWT_SECRET=${JWT_SECRET:-}
-      # Set TRUST_PROXY=1 (or trusted proxy IP/CIDR) when running behind Nginx/Traefik/Caddy,
-      # or configure Trust Proxy dynamically inside the DecaTone Web UI (Admin -> Networking & TLS).
+      # Behind Nginx/Traefik/Caddy: trusted proxy IPs/CIDRs (e.g. 172.18.0.0/16 or "loopback, uniquelocal").
+      # Overrides the setup wizard / Admin -> Networking & TLS value. See docs/reverse-proxy.md.
       - TRUST_PROXY=${TRUST_PROXY:-}
       # Optional overrides: proxy | acme | local_ca
       - TLS_MODE=${TLS_MODE:-}

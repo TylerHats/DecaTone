@@ -33,6 +33,7 @@ import {
 import { useBranding } from '../context/BrandingContext';
 import { clearUnlockedKey, purgeLegacyStorageKeys } from '../services/e2eeCrypto';
 import { copyToClipboard } from '../utils/clipboard';
+import { ReverseProxySetup, ReverseProxyValue, trustValueFor } from '../components/ReverseProxySetup';
 
 export const AdminDashboardPage: React.FC = () => {
   const { refreshBranding } = useBranding();
@@ -98,7 +99,7 @@ export const AdminDashboardPage: React.FC = () => {
   const [sslStatus, setSslStatus] = useState<any>(null);
   const [healthInfo, setHealthInfo] = useState<any>(null);
   const [tlsMode, setTlsMode] = useState<'proxy' | 'acme' | 'local_ca'>('proxy');
-  const [trustProxyInput, setTrustProxyInput] = useState<string>('false');
+  const [proxySetup, setProxySetup] = useState<ReverseProxyValue>({ behindProxy: false, trustedProxies: '', publicBaseUrl: '' });
   const [acmeDomain, setAcmeDomain] = useState('');
   const [acmeEmail, setAcmeEmail] = useState('');
   const [acmeStaging, setAcmeStaging] = useState(false);
@@ -272,7 +273,12 @@ export const AdminDashboardPage: React.FC = () => {
         if (sslData.mode === 'proxy' || sslData.mode === 'acme' || sslData.mode === 'local_ca') {
           setTlsMode(sslData.mode);
         }
-        setTrustProxyInput(String(sslData.trustProxyRaw ?? 'false'));
+        const rawTrust = String(sslData.trustProxyRaw ?? 'false');
+        setProxySetup({
+          behindProxy: sslData.trustProxyKind ? sslData.trustProxyKind !== 'off' : rawTrust !== 'false',
+          trustedProxies: rawTrust === 'false' ? '' : rawTrust,
+          publicBaseUrl: String(sslData.publicBaseUrl || '')
+        });
         if (sslData.acme) {
           setAcmeDomain(sslData.acme.domain || '');
           setAcmeEmail(sslData.acme.email || '');
@@ -950,7 +956,8 @@ export const AdminDashboardPage: React.FC = () => {
         credentials: 'include',
         body: JSON.stringify({
           mode: tlsMode,
-          trustProxy: trustProxyInput,
+          ...(sslStatus?.trustProxyEnvLocked ? {} : { trustProxy: trustValueFor(proxySetup) }),
+          ...(sslStatus?.publicBaseUrlEnvLocked ? {} : { publicBaseUrl: proxySetup.publicBaseUrl.trim() }),
           acmeDomain,
           acmeEmail,
           acmeStaging,
@@ -2342,31 +2349,31 @@ export const AdminDashboardPage: React.FC = () => {
                 </select>
               </div>
 
-              <div className="form-group">
-                <label className="form-label">
-                  Express Trust Proxy {sslStatus?.trustProxyEnvLocked && <span style={{ color: 'var(--accent-amber)' }}>(Env Overridden)</span>}
-                </label>
-                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                  <input
-                    type="text"
-                    className="form-input"
-                    disabled={Boolean(sslStatus?.trustProxyEnvLocked)}
-                    value={trustProxyInput}
-                    onChange={(e) => setTrustProxyInput(e.target.value)}
-                    placeholder="false, 1, or loopback,uniquelocal"
-                    style={{ fontFamily: 'var(--font-mono)' }}
-                  />
-                  <button
-                    type="button"
-                    disabled={Boolean(sslStatus?.trustProxyEnvLocked)}
-                    onClick={() => setTrustProxyInput(trustProxyInput === 'false' || !trustProxyInput ? '1' : 'false')}
-                    className="btn btn-secondary btn-sm"
-                  >
-                    {trustProxyInput === 'false' || !trustProxyInput ? 'Enable (1 hop)' : 'Disable'}
-                  </button>
-                </div>
-              </div>
             </div>
+
+            {sslStatus?.trustProxyError && (
+              <div style={{ color: '#f87171', fontSize: '0.82rem', marginBottom: '0.75rem' }}>{sslStatus.trustProxyError}</div>
+            )}
+            {sslStatus?.trustProxyKind === 'hops' && (
+              <div style={{ color: 'var(--accent-amber)', fontSize: '0.82rem', marginBottom: '0.75rem' }}>
+                Proxy trust is set as a hop count ({sslStatus.trustProxyRaw}). That also trusts clients that connect directly, so they could fake their address. Replace it with your proxy&apos;s address and run the test.
+              </div>
+            )}
+            {Array.isArray(sslStatus?.untrustedForwarding) && sslStatus.untrustedForwarding.length > 0 && (
+              <div style={{ color: 'var(--accent-amber)', fontSize: '0.82rem', marginBottom: '0.75rem' }}>
+                DecaTone has received proxy headers from untrusted address{sslStatus.untrustedForwarding.length > 1 ? 'es' : ''}{' '}
+                {sslStatus.untrustedForwarding.map((u: any) => `${u.peer} (${u.count}×)`).join(', ')} and ignored them. If that is your proxy, trust it below.
+              </div>
+            )}
+
+            <ReverseProxySetup
+              value={proxySetup}
+              onChange={setProxySetup}
+              checkEndpoint="/api/admin/proxy-check"
+              trustEnvLocked={Boolean(sslStatus?.trustProxyEnvLocked)}
+              publicUrlEnvLocked={Boolean(sslStatus?.publicBaseUrlEnvLocked)}
+              suggested={sslStatus?.trustProxySuggested}
+            />
 
             {tlsMode === 'acme' && (
               <div style={{ background: 'rgba(0,0,0,0.28)', border: '1px solid var(--border-subtle)', padding: '1rem', borderRadius: 'var(--radius-sm)', marginBottom: '1rem' }}>

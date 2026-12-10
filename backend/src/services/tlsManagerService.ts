@@ -10,6 +10,12 @@ import * as acme from 'acme-client';
 import forge from 'node-forge';
 import { DATA_DIR, TLS_DIR, ensureDirectories } from '../config/paths';
 import { execute, query, queryOne } from '../db/connection';
+import {
+  getUntrustedForwardingSightings,
+  parseTrustProxySetting,
+  SUGGESTED_TRUSTED_PROXIES,
+  TrustProxyValue
+} from '../config/proxyTrust';
 
 export type TlsMode = 'proxy' | 'acme' | 'local_ca';
 
@@ -36,20 +42,10 @@ function ensureTlsSubdirs(): void {
   if (!fs.existsSync(ACME_DIR)) fs.mkdirSync(ACME_DIR, { recursive: true });
 }
 
-export function parseTrustProxyValue(raw: string | undefined | null): boolean | number | string {
-  const val = String(raw ?? '').trim();
-  if (!val || val.toLowerCase() === 'false' || val === '0') {
-    return false;
-  }
-  if (val.toLowerCase() === 'true') {
-    return 1;
-  }
-  if (/^\d+$/.test(val)) {
-    const hops = parseInt(val, 10);
-    return hops > 0 ? hops : false;
-  }
-  // Custom IP, comma-separated IPs/CIDRs, or Express preset ('loopback', 'uniquelocal')
-  return val;
+/** Express `trust proxy` value for a stored/env setting. Invalid input fails safe to `false`. Never returns `true`. */
+export function parseTrustProxyValue(raw: string | undefined | null): TrustProxyValue {
+  const parsed = parseTrustProxySetting(raw);
+  return parsed.ok ? parsed.value : false;
 }
 
 function generateRsa2048KeyPairAsync(): Promise<{ publicKeyPem: string; privateKeyPem: string }> {
@@ -126,6 +122,22 @@ export function generatePositiveSerialHex(): string {
   return bytes.toString('hex');
 }
 
+/** Public base URL: empty, or an absolute http(s) origin (optionally with a path). Trailing slashes are removed. */
+export function validatePublicBaseUrl(raw: unknown): { ok: boolean; value: string; error?: string } {
+  const v = String(raw ?? '').trim();
+  if (!v) return { ok: true, value: '' };
+  if (v.length > 2048) return { ok: false, value: '', error: 'Public URL is too long.' };
+  try {
+    const u = new URL(v);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.host || u.username || u.password || u.search || u.hash) {
+      throw new Error('bad');
+    }
+    return { ok: true, value: v.replace(/\/+$/, '') };
+  } catch {
+    return { ok: false, value: '', error: 'Public URL must be an absolute http:// or https:// address such as https://phone.example.com' };
+  }
+}
+
 class TlsManagerService {
   private expressApp: Express | null = null;
   private liveServer: http.Server | https.Server | null = null;
@@ -152,7 +164,8 @@ class TlsManagerService {
           'tls_acme_email',
           'tls_acme_staging',
           'tls_local_ca_hosts',
-          'trust_proxy'
+          'trust_proxy',
+          'public_base_url'
         )`
       );
       const map: Record<string, string> = {};
@@ -176,21 +189,32 @@ class TlsManagerService {
     return 'proxy';
   }
 
-  public async applyTrustProxy(appOverride?: Express): Promise<boolean | number | string> {
-    const targetApp = appOverride || this.expressApp;
+  private trustProxyError: string | null = null;
+
+  /** Effective raw trust setting: TRUST_PROXY env wins over the Admin Center value. */
+  public async getTrustProxyRaw(): Promise<{ raw: string; source: 'env' | 'settings' }> {
     const envRaw = (process.env.TRUST_PROXY ?? '').trim();
-    let effectiveRaw: string;
-    if (envRaw.length > 0) {
-      effectiveRaw = envRaw;
+    if (envRaw.length > 0) return { raw: envRaw, source: 'env' };
+    const map = await this.getSettingsMap();
+    return { raw: map['trust_proxy'] ?? 'false', source: 'settings' };
+  }
+
+  /** Applies the effective trust setting to Express (hot: takes effect on the next request). */
+  public async applyTrustProxy(appOverride?: Express): Promise<TrustProxyValue> {
+    const targetApp = appOverride || this.expressApp;
+    const { raw, source } = await this.getTrustProxyRaw();
+    const parsed = parseTrustProxySetting(raw);
+    if (!parsed.ok) {
+      this.trustProxyError = `${source === 'env' ? 'TRUST_PROXY' : 'Saved trust_proxy'} value is invalid (${parsed.error}). Proxy headers are ignored until it is fixed.`;
+      console.error(`[Proxy] ${this.trustProxyError}`);
     } else {
-      const map = await this.getSettingsMap();
-      effectiveRaw = map['trust_proxy'] ?? 'false';
+      this.trustProxyError = null;
     }
-    const parsed = parseTrustProxyValue(effectiveRaw);
     if (targetApp) {
-      targetApp.set('trust proxy', parsed);
+      // Never Express' permissive `true`; parsed.value is false, a hop count, or an address list.
+      targetApp.set('trust proxy', parsed.value);
     }
-    return parsed;
+    return parsed.value;
   }
 
   /**
@@ -686,6 +710,8 @@ class TlsManagerService {
     const map = await this.getSettingsMap();
     const trustProxyEnv = (process.env.TRUST_PROXY ?? '').trim();
     const rawTrustProxy = trustProxyEnv.length > 0 ? trustProxyEnv : (map['trust_proxy'] ?? 'false');
+    const parsedTrust = parseTrustProxySetting(rawTrustProxy);
+    const publicBaseUrlEnv = (process.env.PUBLIC_BASE_URL || '').trim();
 
     const acmeCertInfo = parseCertificateDates(ACME_CERT_PATH);
     const localCaInfo = this.getLocalCaInfo();
@@ -694,8 +720,10 @@ class TlsManagerService {
       process.env.SSL_CERT ? path.resolve(process.env.SSL_CERT) : path.join(DATA_DIR, 'cert.pem')
     );
 
-    const forwardedProto = req ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() : '';
-    const effectiveProtocol = forwardedProto || (this.activeIsHttps ? 'https' : 'http');
+    // Only believe X-Forwarded-Proto from a trusted peer (req.protocol applies the trust setting).
+    const effectiveProtocol = req ? req.protocol : (this.activeIsHttps ? 'https' : 'http');
+    const peerTrusted = req ? Boolean((req.app?.get('trust proxy fn') as any)?.(req.socket?.remoteAddress || '', 0)) : false;
+    const viaTrustedProxy = Boolean(req && peerTrusted && (req.headers['x-forwarded-for'] || req.headers['x-forwarded-proto']));
 
     const wantsHttps = mode === 'acme' || mode === 'local_ca';
     const restartRequired = wantsHttps !== this.activeIsHttps && !(mode === 'proxy' && !this.activeIsHttps);
@@ -705,10 +733,16 @@ class TlsManagerService {
       activeProtocol: this.activeIsHttps ? 'https' : 'http',
       effectiveProtocol,
       isHttps: effectiveProtocol === 'https',
-      isBehindReverseProxy: !!forwardedProto,
-      trustProxyRaw: rawTrustProxy,
-      trustProxyEffective: parseTrustProxyValue(rawTrustProxy),
+      isBehindReverseProxy: viaTrustedProxy,
+      trustProxyRaw: parsedTrust.ok ? parsedTrust.normalized : rawTrustProxy,
+      trustProxyEffective: parsedTrust.ok ? parsedTrust.value : false,
+      trustProxyKind: parsedTrust.kind,
+      trustProxyError: this.trustProxyError || (parsedTrust.ok ? null : parsedTrust.error),
       trustProxyEnvLocked: trustProxyEnv.length > 0,
+      trustProxySuggested: SUGGESTED_TRUSTED_PROXIES,
+      untrustedForwarding: getUntrustedForwardingSightings(),
+      publicBaseUrl: publicBaseUrlEnv || map['public_base_url'] || '',
+      publicBaseUrlEnvLocked: publicBaseUrlEnv.length > 0,
       tlsModeEnvLocked: !!(process.env.TLS_MODE || '').trim(),
       restartRequired,
       customPemPresent: !!customCertInfo,
@@ -742,17 +776,33 @@ class TlsManagerService {
   public async updateConfig(params: {
     mode?: TlsMode;
     trustProxy?: string | boolean | number;
+    publicBaseUrl?: string;
     acmeDomain?: string;
     acmeEmail?: string;
     acmeStaging?: boolean;
     localCaHosts?: string;
   }) {
+    // Validate everything before writing anything.
+    let trustToStore: string | undefined;
     if (params.trustProxy !== undefined) {
-      const valStr = typeof params.trustProxy === 'boolean'
-        ? (params.trustProxy ? '1' : 'false')
-        : String(params.trustProxy).trim() || 'false';
-      await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['trust_proxy', valStr]);
+      // Older clients sent a boolean; `true` now means the safe suggested list, never "trust everyone".
+      const candidate = params.trustProxy === true ? SUGGESTED_TRUSTED_PROXIES : params.trustProxy;
+      const parsed = parseTrustProxySetting(candidate);
+      if (!parsed.ok) throw new Error(parsed.error);
+      trustToStore = parsed.normalized;
+    }
+    let publicUrlToStore: string | undefined;
+    if (params.publicBaseUrl !== undefined) {
+      const checked = validatePublicBaseUrl(params.publicBaseUrl);
+      if (!checked.ok) throw new Error(checked.error);
+      publicUrlToStore = checked.value;
+    }
+    if (trustToStore !== undefined) {
+      await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['trust_proxy', trustToStore]);
       await this.applyTrustProxy();
+    }
+    if (publicUrlToStore !== undefined) {
+      await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['public_base_url', publicUrlToStore]);
     }
 
     if (params.acmeDomain !== undefined) {

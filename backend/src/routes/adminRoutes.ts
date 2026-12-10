@@ -35,7 +35,9 @@ import { homeAssistantMqttService } from '../services/homeAssistantMqttService';
 import { TtsAudioService, TtsEngineType } from '../services/ttsAudioService';
 import { VoicemailCryptoService } from '../services/voicemailCryptoService';
 import { getPhoneConfig, isReservedNumberOrPrefix } from '../services/phoneAllocationService';
-import { tlsManagerService } from '../services/tlsManagerService';
+import { tlsManagerService, validatePublicBaseUrl } from '../services/tlsManagerService';
+import { proxyCheckHttpHandler } from '../services/proxyCheckService';
+import { parseTrustProxySetting } from '../config/proxyTrust';
 import {
   ensureOtaSigningKeypair,
   getCachedFirmwareSha256,
@@ -59,6 +61,7 @@ const adminBackupOpsLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminBackupOp
 const adminBackupRestoreLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminBackupRestore));
 const adminUpdateApplyLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminUpdateApply));
 const adminDestructiveLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminDestructive));
+const adminProxyCheckLimiter = rateLimit(limiterOptions(RATE_LIMITS.adminProxyCheck));
 
 router.use(apiIpLimiter, authenticateToken, requireAdmin, adminApiLimiter);
 
@@ -1573,6 +1576,9 @@ router.get(['/tls', '/ssl-status'], async (req: AuthenticatedRequest, res: Respo
   }
 });
 
+// "Test proxy setup" from Admin Center (optionally against an unsaved candidate trust list)
+router.get('/proxy-check', adminProxyCheckLimiter, proxyCheckHttpHandler('admin'));
+
 router.put('/tls', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const status = await tlsManagerService.updateConfig(req.body || {});
@@ -1755,6 +1761,21 @@ router.post('/settings', async (req: AuthenticatedRequest, res: Response) => {
           return res.status(400).json({ error: `Invalid URL scheme for ${urlKey}. Must start with /branding/ or https://` });
         }
       }
+    }
+
+    if ('trust_proxy' in settings) {
+      const parsedTrust = parseTrustProxySetting(settings.trust_proxy);
+      if (!parsedTrust.ok) {
+        return res.status(400).json({ error: parsedTrust.error });
+      }
+      settings.trust_proxy = parsedTrust.normalized;
+    }
+    if ('public_base_url' in settings) {
+      const checkedUrl = validatePublicBaseUrl(settings.public_base_url);
+      if (!checkedUrl.ok) {
+        return res.status(400).json({ error: checkedUrl.error });
+      }
+      settings.public_base_url = checkedUrl.value;
     }
 
     if ('system_timezone' in settings && settings.system_timezone) {
