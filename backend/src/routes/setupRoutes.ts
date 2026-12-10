@@ -202,7 +202,7 @@ router.post('/initialize', setupRateLimiter, async (req: Request, res: Response)
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['phone_number_max_length', String(maxLen)]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['number_assignment_mode', validMode]);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['allow_user_number_choice', validMode === 'user_choice' ? 'true' : 'false']);
-    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['installed_version', '1.4.0']);
+    await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['installed_version', '1.4.1']);
     await execute('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', ['firmware_latest_version', '1.4.0']);
 
     if (ttsEngine || ttsVoice) {
