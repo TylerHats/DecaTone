@@ -20,6 +20,19 @@ services:
       - ACME_HTTP_PORT=${ACME_HTTP_PORT:-8080}
       # Optional cookie Secure override ('true' | 'false'); auto-detected from req.secure by default
       - COOKIE_SECURE=${COOKIE_SECURE:-}
+      # Public URL used for links in emails (e.g. https://phone.example.com). Recommended behind a reverse proxy.
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      # Comma-separated extra trusted Host header names/IPs (used to build public URLs safely)
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
+      # Comma-separated allowed browser/WebSocket origins, e.g. https://phone.example.com ('*' is ignored)
+      - CORS_ORIGIN=${CORS_ORIGIN:-}
+      # External HTTPS port if not 443 (only used when validating Host headers)
+      - HTTPS_PORT=${HTTPS_PORT:-}
+      # Native HTTPS: paths to PEM cert/key inside the container (e.g. mounted under /app/backend/data/tls)
+      - SSL_CERT=${SSL_CERT:-}
+      - SSL_KEY=${SSL_KEY:-}
+      # Fallback for the "Allow self-signed SMTP certificate" setting ('true' | 'false')
+      - SMTP_ALLOW_SELF_SIGNED=${SMTP_ALLOW_SELF_SIGNED:-}
     volumes:
       - decatone-data:/app/backend/data
       - decatone-uploads:/app/backend/uploads

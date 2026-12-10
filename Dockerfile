@@ -1,5 +1,5 @@
 # Stage 1: Build Frontend & Backend
-FROM node:22-slim AS builder
+FROM node:22-trixie-slim AS builder
 
 WORKDIR /app
 ENV npm_config_onnxruntime_node_install_cuda=skip
@@ -29,8 +29,8 @@ RUN npm run build
 # Prune devDependencies to keep only production packages for runtime
 RUN cd backend && npm prune --omit=dev --no-audit --no-fund
 
-# Stage 2: Minimal, Hardened Debian Slim Runtime Image (glibc for Piper & Kokoro ONNX)
-FROM node:22-slim AS runner
+# Stage 2: Minimal, Hardened Debian 13 (trixie) Slim Runtime Image (glibc for Piper & Kokoro ONNX)
+FROM node:22-trixie-slim AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
