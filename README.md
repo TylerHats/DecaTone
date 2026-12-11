@@ -5,12 +5,13 @@
 
   <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.2)</h3>
 
-  [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-  [![Docker Image](https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fdecatone-blue?logo=docker)](https://hub.docker.com/r/tylerhats/decatone)
-  [![ESP32-S3](https://img.shields.io/badge/Hardware-ESP32--S3-red?logo=espressif)](https://www.espressif.com/)
-  [![Node.js](https://img.shields.io/badge/Backend-Node.js%2022%20%7C%20TypeScript-green?logo=node.js)](https://nodejs.org/)
-  [![React](https://img.shields.io/badge/Frontend-React%2018%20%7C%20Vite-cyan?logo=react)](https://react.dev/)
-  [![Wiki](https://img.shields.io/badge/Docs-GitHub%20Wiki-indigo?logo=readthedocs)](https://github.com/TylerHats/DecaTone/wiki)
+  <p>
+    <a href="https://github.com/TylerHats/DecaTone/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/DecaTone?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
+    <a href="https://github.com/TylerHats/DecaTone/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/DecaTone/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+    <a href="https://hub.docker.com/r/tylerhats/decatone"><img src="https://img.shields.io/docker/pulls/tylerhats/decatone?style=flat-square&labelColor=11161F&label=Docker%20pulls&color=2563EB&logo=docker" alt="Docker Hub pulls" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/DecaTone?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
+    <a href="https://www.espressif.com/"><img src="https://img.shields.io/badge/Hardware-ESP32--S3-E7352C?style=flat-square&labelColor=11161F&logo=espressif" alt="ESP32-S3" /></a>
+  </p>
 </div>
 
 ---
