@@ -46,6 +46,7 @@
 - **Hardened HttpOnly Auth & Non-Extractable Vaults**: REST and `/ws/phone` connections authenticate strictly via `HttpOnly` cookies (zero `localStorage` tokens), pair-gated WebSocket switchboard commands, Host-header poisoning protection, SHA-256 hashed password-reset tokens, and non-extractable WebCrypto `CryptoKey` storage in `decatone_vault_db` over HTTPS/`localhost` (with `@noble/*` RAM fallback on plain HTTP LANs).
 - **Hardware PoP & Zero `setInsecure()` TLS**: Each ESP32-S3 generates a permanent `P-256` NVS identity keypair (`dev_priv` / `dev_pub`), proves possession via ECDSA `register_challenge` before registering unpaired, connects using Mozilla CA roots plus explicit **Local Root CA PEM** configured in the Setup Portal (multi-page NVS blob, no silent CA auto-pinning), and protects its captive portal with a **per-device 10-character WPA2 password** printed to USB Serial.
 - **ECDSA P-256 Signed OTA & Safe Reset**: Production firmware updates (`OTA_ALLOW_UNSIGNED_DEV=0`) require `https://`, valid **ECDSA P-256** signatures (`ota_pub_b64` / `OTA_SIGNING_PUBKEY_B64`), same-origin verification, and 64-char SHA-256 checksums on a dedicated 16 KB FreeRTOS OTA task, plus a **5-second `BOOT` (`GPIO 0`) factory reset**.
+- **API Rate Limiting**: Every authenticated, admin and static route is rate limited. Generous per-IP limits sit in front of login-protected routes (2000/min) and static content (1200/min), authenticated and admin routes get per-user limits (600/min) so households behind one NAT or proxy don't share a budget, and sensitive actions have tight caps (for example data export 10/hour, backup restore 5/hour). ESP32 phone traffic keeps its own limits. Behind a reverse proxy, trust the proxy (see [docs/reverse-proxy.md](docs/reverse-proxy.md)) so limits count real client IPs.
 
 ---
 
@@ -61,7 +62,7 @@
 - **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
-- **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing by default), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
+- **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing is trusted until you choose **Yes**, which pre-fills `loopback, uniquelocal`; the test then offers one-click buttons to narrow it to your proxy's exact address or network), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
 - **Automatic Let's Encrypt (`acme` mode)**: Built-in ACME HTTP-01 challenge responder (running on non-root port `8080` with `cap_net_bind_service` set at build time), automated certificate renewal, and live HTTPS certificate hot-reload for bare-metal / direct internet hosts.
 - **Private LAN Root CA (`local_ca` mode)**: Built-in internal X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, positive 63-bit serials, 365-day leaf certificates, and explicit ESP32-S3 Setup Portal CA pinning.
 
@@ -155,8 +156,11 @@ cd DecaTone
 ```
 
 Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-slim` (Debian 13)):
-- **`tylerhats/decatone:1.4.2`** (Pinned Release)
+- **`tylerhats/decatone:1.4.2`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
 - **`tylerhats/decatone:latest`** (Latest Stable)
+- Mirrored on GitHub Container Registry as **`ghcr.io/tylerhats/decatone`** with the same tags.
+
+The container handles `SIGTERM`, so `docker stop` / `docker compose down` shut DecaTone down cleanly (WebSockets closed, database checkpointed) in under a second.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/decatone`) and GitHub Container Registry (`ghcr.io/tylerhats/decatone`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
 

@@ -59,7 +59,7 @@ server {
   server_name phone.example.com;
   ssl_certificate     /etc/ssl/phone.example.com/fullchain.pem;
   ssl_certificate_key /etc/ssl/phone.example.com/privkey.pem;
-  client_max_body_size 50m;            # firmware and backup uploads
+  client_max_body_size 256m;           # backup restores (up to 250 MB) and firmware uploads
 
   location / {
     proxy_pass http://127.0.0.1:4000;  # or http://decatone:4000 on a Docker network
