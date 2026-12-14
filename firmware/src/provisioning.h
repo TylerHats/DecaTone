@@ -18,6 +18,7 @@ struct DeviceConfig {
   String deviceId;
   String deviceToken;
   String wrappedVmKey;
+  String portalApPassword;
   String hardwareProfile;
   String callCodec = "auto";
   float bellFrequencyHz = DEFAULT_BELL_FREQ_HZ;

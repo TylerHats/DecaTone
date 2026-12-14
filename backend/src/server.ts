@@ -432,7 +432,7 @@ if (fs.existsSync(FRONTEND_DIST_DIR)) {
     })
   );
 
-  app.get('*', staticIpLimiter, (req, res) => {
+  app.get('*', (req, res) => {
     if (
       !req.path.startsWith('/api') &&
       !req.path.startsWith('/uploads') &&

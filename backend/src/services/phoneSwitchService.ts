@@ -4539,7 +4539,9 @@ export class PhoneSwitchService {
       } catch {}
     }
     await new Promise<void>((resolve) => {
+      let poll: ReturnType<typeof setInterval>;
       const timer = setTimeout(() => {
+        clearInterval(poll);
         for (const client of wss.clients) {
           try {
             client.terminate();
@@ -4547,7 +4549,7 @@ export class PhoneSwitchService {
         }
         resolve();
       }, timeoutMs);
-      const poll = setInterval(() => {
+      poll = setInterval(() => {
         if (wss.clients.size === 0) {
           clearTimeout(timer);
           clearInterval(poll);
@@ -4555,6 +4557,7 @@ export class PhoneSwitchService {
         }
       }, 50);
       timer.unref?.();
+      poll.unref?.();
     });
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   }

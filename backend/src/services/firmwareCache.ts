@@ -135,3 +135,8 @@ export function invalidateFirmwareShaCache(): void {
   cachedFwSha = null;
 }
 
+/** Clear cached ECDSA P-256 OTA signing keypair after backup restores or resets. */
+export function invalidateOtaSigningKeypairCache(): void {
+  cachedOtaKeyInfo = null;
+}
+

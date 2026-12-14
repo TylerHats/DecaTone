@@ -3,7 +3,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="DecaTone Logo" width="180" style="border-radius: 20px; box-shadow: 0 0 25px rgba(14, 165, 233, 0.4);" />
 
-  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.2)</h3>
+  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.3)</h3>
 
   <p>
     <a href="https://github.com/TylerHats/DecaTone/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/DecaTone?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
@@ -45,7 +45,7 @@
 
 ### 3. Cookie Auth, Hardware Proof-of-Possession & Verified TLS/OTA
 - **Hardened HttpOnly Auth & Non-Extractable Vaults**: REST and `/ws/phone` connections authenticate strictly via `HttpOnly` cookies (zero `localStorage` tokens), pair-gated WebSocket switchboard commands, Host-header poisoning protection, SHA-256 hashed password-reset tokens, and non-extractable WebCrypto `CryptoKey` storage in `decatone_vault_db` over HTTPS/`localhost` (with `@noble/*` RAM fallback on plain HTTP LANs).
-- **Hardware PoP & Zero `setInsecure()` TLS**: Each ESP32-S3 generates a permanent `P-256` NVS identity keypair (`dev_priv` / `dev_pub`), proves possession via ECDSA `register_challenge` before registering unpaired, connects using Mozilla CA roots plus explicit **Local Root CA PEM** configured in the Setup Portal (multi-page NVS blob, no silent CA auto-pinning), and protects its captive portal with a **per-device 10-character WPA2 password** printed to USB Serial.
+- **Hardware PoP & Zero `setInsecure()` TLS**: Each ESP32-S3 generates a permanent `P-256` NVS identity keypair (`dev_priv` / `dev_pub`), proves possession via ECDSA `register_challenge` before registering unpaired, connects using Mozilla CA roots plus explicit **Local Root CA PEM** configured in the Setup Portal (multi-page NVS blob, no silent CA auto-pinning), and protects its captive portal with a **randomly generated, NVS-persisted 10-character WPA2 password** printed to USB Serial.
 - **ECDSA P-256 Signed OTA & Safe Reset**: Production firmware updates (`OTA_ALLOW_UNSIGNED_DEV=0`) require `https://`, valid **ECDSA P-256** signatures (`ota_pub_b64` / `OTA_SIGNING_PUBKEY_B64`), same-origin verification, and 64-char SHA-256 checksums on a dedicated 16 KB FreeRTOS OTA task, plus a **5-second `BOOT` (`GPIO 0`) factory reset**.
 - **API Rate Limiting**: Every authenticated, admin and static route is rate limited. Generous per-IP limits sit in front of login-protected routes (2000/min) and static content (1200/min), authenticated and admin routes get per-user limits (600/min) so households behind one NAT or proxy don't share a budget, and sensitive actions have tight caps (for example data export 10/hour, backup restore 5/hour). ESP32 phone traffic keeps its own limits. Behind a reverse proxy, trust the proxy (see [docs/reverse-proxy.md](docs/reverse-proxy.md)) so limits count real client IPs.
 
@@ -65,7 +65,7 @@
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
 - **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing is trusted until you choose **Yes**, which pre-fills `loopback, uniquelocal`; the test then offers one-click buttons to narrow it to your proxy's exact address or network), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
 - **Automatic Let's Encrypt (`acme` mode)**: Built-in ACME HTTP-01 challenge responder (running on non-root port `8080` with `cap_net_bind_service` set at build time), automated certificate renewal, and live HTTPS certificate hot-reload for bare-metal / direct internet hosts.
-- **Private LAN Root CA (`local_ca` mode)**: Built-in internal X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, positive 63-bit serials, 365-day leaf certificates, and explicit ESP32-S3 Setup Portal CA pinning.
+- **Private LAN Root CA (`local_ca` mode)**: Built-in internal X.509 Root CA with downloadable `/api/tls/ca.crt`, configurable host/IP SANs, positive 127-bit serials, 365-day leaf certificates, and explicit ESP32-S3 Setup Portal CA pinning.
 
 ### 👥 Multi-Phone Accounts, Composite Area Codes & Party-Line Auto-Join
 - **Multiple Telephones per Account & Composite Area Codes**: Link multiple physical rotary phones to one extension with per-device labels and ring toggles (`ring_enabled`), with composite `(area_code, phone_number)` routing support across up to 15-digit dial plans.
@@ -157,7 +157,7 @@ cd DecaTone
 ```
 
 Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-slim` (Debian 13)):
-- **`tylerhats/decatone:1.4.2`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
+- **`tylerhats/decatone:1.4.3`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 - Mirrored on GitHub Container Registry as **`ghcr.io/tylerhats/decatone`** with the same tags.
 
