@@ -7,6 +7,7 @@ import {
   compileTrust,
   inspectProxyRequest,
   normalizeAddress,
+  parseSavableTrustProxySetting,
   parseTrustProxySetting,
   resolveClientAddress,
   SPOOF_PROBE_ADDRESS,
@@ -42,7 +43,7 @@ async function buildEvaluation(app: { get(name: string): any } | undefined, para
   let evaluatedSource: 'active' | 'candidate' = 'active';
   // A candidate value lets the admin test before saving. The env var always wins, so it is tested as-is.
   if (!envLocked && params.trust !== undefined && params.trust !== '') {
-    const candidate = parseTrustProxySetting(String(params.trust));
+    const candidate = parseSavableTrustProxySetting(String(params.trust));
     if (!candidate.ok) return { error: candidate.error };
     evaluated = candidate;
     evaluatedSource = 'candidate';
@@ -81,15 +82,21 @@ export function proxyCheckHttpHandler(mode: 'setup' | 'admin') {
         return res.status(403).json({ error: 'System is already initialized. Use Admin Center → Networking & TLS.' });
       }
       const q = req.query as Record<string, unknown>;
+      if (q.trust !== undefined && typeof q.trust !== 'string') {
+        return res.status(400).json({ error: 'Invalid trust parameter.' });
+      }
+      if (q.publicUrl !== undefined && typeof q.publicUrl !== 'string') {
+        return res.status(400).json({ error: 'Invalid publicUrl parameter.' });
+      }
       const ev = await buildEvaluation(req.app, {
-        trust: typeof q.trust === 'string' ? q.trust : undefined,
-        publicUrl: typeof q.publicUrl === 'string' ? q.publicUrl : undefined,
+        trust: q.trust,
+        publicUrl: q.publicUrl,
         pageProtocol: q.pageProtocol,
         pageHost: q.pageHost
       });
       if ('error' in ev) return res.status(400).json({ error: ev.error });
-      const xff = String(req.headers['x-forwarded-for'] || '');
-      const spoofProbe = q.spoofProbe === '1' && xff.split(',').map((s) => s.trim()).includes(SPOOF_PROBE_ADDRESS);
+      // Treat spoofProbe=1 as active even when a proxy (e.g. Caddy) stripped SPOOF_PROBE_ADDRESS from XFF.
+      const spoofProbe = q.spoofProbe === '1';
       const report = inspectProxyRequest(req, {
         trust: ev.trust,
         behindProxy: ev.behindProxy,
@@ -144,11 +151,15 @@ export function registerProxyCheckWebSocket(app: Express): void {
         }
       }
       const url = new URL(request.url || '/', 'http://localhost');
-      const ev = await buildEvaluation(app, {
-        trust: url.searchParams.get('trust') ?? undefined,
-        pageProtocol: url.searchParams.get('pageProtocol') ?? undefined,
-        pageHost: url.searchParams.get('pageHost') ?? undefined
-      });
+      const trustValues = url.searchParams.getAll('trust');
+      const ev =
+        trustValues.length > 1
+          ? { error: 'Invalid trust parameter.' }
+          : await buildEvaluation(app, {
+              trust: trustValues[0] ?? undefined,
+              pageProtocol: url.searchParams.get('pageProtocol') ?? undefined,
+              pageHost: url.searchParams.get('pageHost') ?? undefined
+            });
       // Would /ws/phone accept this browser's Origin under the trust setting being tested?
       const originAllowed = phoneSwitchService.isWebSocketOriginAllowed(request, 'error' in ev ? undefined : ev.trust);
       probeWss.handleUpgrade(request, socket, head, async (ws) => {

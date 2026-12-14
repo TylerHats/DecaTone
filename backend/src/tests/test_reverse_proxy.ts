@@ -2,12 +2,13 @@ import http from 'http';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { runMigrations } from '../db/migrations';
-import { execute } from '../db/connection';
+import { execute, queryOne } from '../db/connection';
 import { limiterOptions } from '../middleware/rateLimit';
 import {
   compileTrust,
   getUntrustedForwardingSightings,
   clearUntrustedForwardingSightings,
+  HOP_COUNT_NOT_SAVABLE,
   noteForwardingHeaders,
   parseTrustProxySetting,
   resolveClientAddress,
@@ -189,15 +190,58 @@ async function runTests() {
     r = await q({ trust: 'loopback', pageProtocol: 'http:', pageHost: 'phone.example.com:8080' }, { 'x-forwarded-for': '203.0.113.7', host: 'decatone:4000' });
     assert(r.body.checks.find((c: any) => c.id === 'host').status === 'fail', 'rewritten Host header fails');
 
-    r = await q({ trust: '2', spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
-    assert(r.body.checks.find((c: any) => c.id === 'spoof').status === 'fail', 'too-high hop count lets the canary through and fails');
-    r = await q({ trust: '1', spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
-    assert(r.body.checks.find((c: any) => c.id === 'spoof').status === 'pass' && r.body.observed.clientIp === '203.0.113.7', 'correct trust blocks the canary');
+    for (const legacy of ['1', '2', '10', 'true']) {
+      r = await q({ trust: legacy });
+      assert(r.status === 400 && r.body.error === HOP_COUNT_NOT_SAVABLE, `legacy hop candidate '${legacy}' rejected consistently with Save`);
+    }
+    const dupTrustRes = await fetch(`${baseUrl}/api/admin/proxy-check?trust=loopback&trust=1`);
+    assert(dupTrustRes.status === 400, 'repeated trust query parameter rejected');
+    const dupUrlRes = await fetch(`${baseUrl}/api/admin/proxy-check?publicUrl=https://a.example&publicUrl=https://b.example`);
+    assert(dupUrlRes.status === 400, 'repeated publicUrl query parameter rejected');
+
+    r = await q({ trust: 'loopback, 203.0.113.0/24', spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
+    assert(r.status === 200 && r.body.checks.find((c: any) => c.id === 'spoof').status === 'fail', 'overly broad trust list lets the canary through and fails');
+    r = await q({ trust: 'loopback', spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
+    assert(r.status === 200 && r.body.checks.find((c: any) => c.id === 'spoof').status === 'pass' && r.body.observed.clientIp === '203.0.113.7', 'tight trust list blocks the canary');
+
+    r = await q({ trust: 'loopback', spoofProbe: '1' }, { 'x-forwarded-for': '203.0.113.7' });
+    assert(r.body.checks.find((c: any) => c.id === 'spoof')?.status === 'pass' && r.body.observed.clientIp === '203.0.113.7', 'proxy that strips spoofed XFF still passes spoof probe');
+
+    const origWarnEnvTest = console.warn;
+    console.warn = () => {};
+    try {
+      process.env.TRUST_PROXY = '2';
+      await tlsManagerService.applyTrustProxy();
+      r = await q({ spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
+      assert(r.status === 200 && r.body.checks.find((c: any) => c.id === 'spoof').status === 'fail', 'env-locked too-high hop count lets the canary through and fails');
+
+      process.env.TRUST_PROXY = '1';
+      await tlsManagerService.applyTrustProxy();
+      r = await q({ spoofProbe: '1' }, { 'x-forwarded-for': `${SPOOF_PROBE_ADDRESS}, 203.0.113.7` });
+      assert(r.status === 200 && r.body.checks.find((c: any) => c.id === 'spoof').status === 'pass' && r.body.observed.clientIp === '203.0.113.7', 'env-locked 1-hop trust remains testable and blocks the canary');
+    } finally {
+      delete process.env.TRUST_PROXY;
+      await tlsManagerService.applyTrustProxy();
+      console.warn = origWarnEnvTest;
+    }
 
     r = await q({ trust: 'not-an-ip' });
     assert(r.status === 400, 'invalid candidate rejected');
     const raw = JSON.stringify(r.body);
     assert(!/jwt|secret|password/i.test(raw), 'no sensitive fields');
+
+    const existingUsers = await queryOne<{ count: number }>('SELECT COUNT(*) as count FROM users');
+    if ((existingUsers?.count || 0) === 0) {
+      const setupOkRes = await fetch(`${baseUrl}/api/setup/proxy-check?trust=loopback`);
+      assert(setupOkRes.status === 200, 'setup proxy check accepts valid candidate before initialization');
+      for (const legacy of ['1', 'true']) {
+        const setupHopRes = await fetch(`${baseUrl}/api/setup/proxy-check?trust=${legacy}`);
+        const setupHopBody: any = await setupHopRes.json();
+        assert(setupHopRes.status === 400 && setupHopBody.error === HOP_COUNT_NOT_SAVABLE, `setup proxy check rejects legacy candidate '${legacy}'`);
+      }
+      const setupDupRes = await fetch(`${baseUrl}/api/setup/proxy-check?trust=loopback&trust=1`);
+      assert(setupDupRes.status === 400, 'setup proxy check rejects repeated trust query parameter');
+    }
 
     const uid = Date.now();
     await execute("INSERT INTO users (username, password_hash, display_name, area_code, phone_number, role) VALUES (?, 'x', 'RP', '212', ?, 'user')", [`rp_${uid}`, `79${uid % 1000}`]);

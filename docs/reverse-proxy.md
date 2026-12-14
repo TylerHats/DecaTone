@@ -32,7 +32,7 @@ Accepted `TRUST_PROXY` values:
 
 - `false` / empty: no proxy. `X-Forwarded-*` headers are ignored.
 - An address list such as `172.18.0.2`, `172.18.0.0/16, loopback`, or `loopback, uniquelocal`.
-- A hop count `1`-`10` (**`TRUST_PROXY` only**). It still works but logs a deprecation warning at startup, because it also trusts clients that bypass the proxy and connect directly. The legacy value `true` means 1 hop. The setup wizard and Admin Center no longer save hop counts. Express' "trust everything" mode is never used.
+- A hop count `1`-`10` (**`TRUST_PROXY` only**). It still works but logs a deprecation warning at startup, because it also trusts clients that bypass the proxy and connect directly. The legacy value `true` means 1 hop. The setup wizard, Admin Center, and **Test proxy setup** no longer accept hop counts. Express' "trust everything" mode is never used.
 
 ## What the test checks
 
@@ -45,7 +45,7 @@ Accepted `TRUST_PROXY` values:
 | Host header | The proxy passes the original `Host` | "Proxy rewrites the Host header": live WebSockets and some form posts would be refused |
 | WebSocket | `/ws/proxy-check` upgrades through the proxy, and the client IP matches | "WebSocket upgrade failed": the proxy isn't forwarding `Upgrade` / `Connection` |
 
-The check endpoints (`GET /api/setup/proxy-check`, `GET /api/admin/proxy-check`, and the `/ws/proxy-check` WebSocket) only echo the caller's own connection details. They work without login only until setup is complete. After that they require an admin, and all three are rate limited.
+The check endpoints (`GET /api/setup/proxy-check`, `GET /api/admin/proxy-check`, and the `/ws/proxy-check` WebSocket) only echo the caller's own connection details. `GET /api/setup/proxy-check` and `/ws/proxy-check` work without login only until setup is complete; after that `GET /api/setup/proxy-check` returns `403`, while `GET /api/admin/proxy-check` and `/ws/proxy-check` require an admin. All three are rate limited.
 
 ## Example configurations
 

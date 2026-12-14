@@ -711,7 +711,7 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
               >
                 <option value="proxy">Reverse Proxy / HTTP Mode (Default — best for Traefik, Nginx Proxy Manager, Caddy)</option>
                 <option value="acme">Built-in Let’s Encrypt HTTPS (Bare-metal / public port 80 auto-renewal)</option>
-                <option value="local_ca">Built-in Local Root CA HTTPS (Offline LAN + automatic ESP32 CA pinning)</option>
+                <option value="local_ca">Built-in Local Root CA HTTPS (Offline LAN — upload ca.crt in ESP32 setup)</option>
               </select>
             </div>
 

@@ -999,7 +999,7 @@ export const AdminDashboardPage: React.FC = () => {
   const handleRegenerateLocalCa = async () => {
     if (
       !window.confirm(
-        'Regenerating the Local Root CA invalidates previously trusted CA certificates on browsers and ESP32 phones until re-fetched. Continue?'
+        'Regenerating the Local Root CA invalidates previously trusted CA certificates on browsers and ESP32 phones until the new ca.crt is re-installed on browsers and re-entered in each ESP32 Setup Portal. Continue?'
       )
     ) {
       return;

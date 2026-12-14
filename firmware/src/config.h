@@ -4,7 +4,7 @@
 // =============================================================================
 // DecaTone Firmware & Storage Configuration
 // =============================================================================
-#define FIRMWARE_VERSION        "1.4.0"
+#define FIRMWARE_VERSION        "1.4.3"
 #define NVS_NAMESPACE           "decatone"
 #define AP_SETUP_PASSWORD       "decatone"
 

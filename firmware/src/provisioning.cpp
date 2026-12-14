@@ -1,6 +1,7 @@
 #include "provisioning.h"
 #include "e2ee_crypto.h"
 #include "tls_ca_bundle.h"
+#include <esp_random.h>
 #include <mbedtls/md.h>
 #include <mbedtls/x509_crt.h>
 #include <math.h>
@@ -219,6 +220,19 @@ void ProvisioningManager::begin() {
   }
 
   m_config.otaSigningPubKeyB64 = m_prefs.getString("ota_pub_b64", "");
+  m_config.portalApPassword = m_prefs.getString("ap_pass", "");
+  if (m_config.portalApPassword.length() < 8) {
+    static constexpr char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    uint8_t rnd[10];
+    esp_fill_random(rnd, sizeof(rnd));
+    String pass;
+    pass.reserve(10);
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+      pass += kAlphabet[rnd[i] & 0x1FU];
+    }
+    m_config.portalApPassword = pass;
+    m_prefs.putString("ap_pass", pass);
+  }
   m_config.callCodec = m_prefs.getString("call_codec", "auto");
   if (m_config.callCodec.length() == 0) m_config.callCodec = "auto";
   m_config.deviceToken = m_prefs.getString("dev_token", "");
@@ -244,22 +258,10 @@ void ProvisioningManager::begin() {
 
 String ProvisioningManager::getPortalApPassword() const {
   RecursiveConfigLock lock(m_mutex);
-  const mbedtls_md_info_t* mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (!mdInfo) return String(AP_SETUP_PASSWORD);
-
-  String seed = m_config.deviceId + ":" + E2eeCryptoManager::base64Encode(m_devPubKey, sizeof(m_devPubKey));
-  uint8_t digest[32];
-  if (mbedtls_md(mdInfo, reinterpret_cast<const unsigned char*>(seed.c_str()), seed.length(), digest) != 0) {
-    return String(AP_SETUP_PASSWORD);
+  if (m_config.portalApPassword.length() >= 8) {
+    return m_config.portalApPassword;
   }
-
-  static constexpr char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  String pass;
-  pass.reserve(10);
-  for (int i = 0; i < 10; i++) {
-    pass += kAlphabet[digest[i] & 0x1FU];
-  }
-  return pass;
+  return String(AP_SETUP_PASSWORD);
 }
 
 void ProvisioningManager::startCaptivePortal() {

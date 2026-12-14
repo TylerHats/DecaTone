@@ -88,7 +88,7 @@ export async function createBackupArchiveInternal(): Promise<{ filename: string;
       JSON.stringify(
         {
           created_at: new Date().toISOString(),
-          version: installedVerRow?.value || '1.4.2',
+          version: installedVerRow?.value || '1.4.3',
           type: 'full_compressed_wal_snapshot'
         },
         null,

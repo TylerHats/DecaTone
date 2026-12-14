@@ -43,6 +43,7 @@ import {
   getCachedFirmwareSha256,
   getEffectiveFirmwareSignature,
   invalidateFirmwareShaCache,
+  invalidateOtaSigningKeypairCache,
   normalizeFirmwareVersion,
   signFirmwareDigest,
   verifyFirmwareSignature
@@ -938,7 +939,9 @@ router.post('/backups/restore', adminBackupRestoreLimiter, (req: AuthenticatedRe
             ensureDirectories();
             await fs.promises.copyFile(restoredOtaKey, path.join(DATA_DIR, 'ota-signing-key.pem'));
             fs.chmodSync(path.join(DATA_DIR, 'ota-signing-key.pem'), 0o600);
+            invalidateOtaSigningKeypairCache();
           }
+          invalidateFirmwareShaCache();
         } finally {
           try {
             fs.rmSync(unpackDir, { recursive: true, force: true });
@@ -1028,7 +1031,7 @@ router.get('/update/check', async (req: AuthenticatedRequest, res: Response) => 
     const channel = channelRow?.value || 'stable';
 
     const installedVersionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "installed_version"');
-    const installedVersion = installedVersionRow?.value || '1.4.2';
+    const installedVersion = installedVersionRow?.value || '1.4.3';
 
     let targetVersion = installedVersion;
     let latestReleaseInfo: any = null;
@@ -1856,6 +1859,7 @@ router.post('/settings', async (req: AuthenticatedRequest, res: Response) => {
       homeAssistantMqttService.reloadFromSettings().catch(console.error);
     }
     if (trustProxyChanged) {
+      await execute("DELETE FROM system_settings WHERE key = 'trust_proxy_migrated_from'");
       await tlsManagerService.applyTrustProxy(req.app as any);
     }
     if ('system_timezone' in settings) {

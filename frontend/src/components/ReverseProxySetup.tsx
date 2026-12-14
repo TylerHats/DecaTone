@@ -109,6 +109,14 @@ function websocketCheck(ws: any, httpClientIp: string | undefined): Check {
       detail: 'The WebSocket upgrade reaches DecaTone, but the browser\'s Origin doesn\'t match the Host the proxy sends, so live phone connections from the web app would be refused. Make the proxy pass the original Host header.'
     };
   }
+  if (ws.error) {
+    return {
+      id: 'websocket',
+      status: 'fail',
+      title: 'WebSocket proxy check rejected',
+      detail: String(ws.error)
+    };
+  }
   if (httpClientIp && ws.clientIp && ws.clientIp !== httpClientIp) {
     return {
       id: 'websocket',
@@ -250,7 +258,7 @@ export const ReverseProxySetup: React.FC<Props> = ({ value, onChange, checkEndpo
           <p style={{ fontSize: '0.76rem', color: 'var(--text-dim)', margin: '0.45rem 0 0' }}>
             Only these addresses may tell DecaTone the real client IP and HTTPS status. The tightest choice is your proxy's exact address; the test below shows it. A
             Docker container's address can change when it is recreated, so for Docker the network range (for example 172.18.0.0/16) is more robust. Hop counts such as
-            "1" still work but are not recommended: they also trust clients that connect directly.
+            &ldquo;1&rdquo; cannot be saved here because they also trust direct clients (only the <code>TRUST_PROXY</code> environment variable still accepts legacy hop counts).
           </p>
         </div>
       )}
