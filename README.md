@@ -60,7 +60,7 @@
 - **Intelligent Power Scaling**: Automatic CPU frequency scaling (`80MHz` on-hook idle → `240MHz` active telephony) and Wi-Fi modem sleep minimize standby heat.
 
 ### 🗣️ Dual Local Offline Neural TTS Engine (Piper & Optional Kokoro)
-- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:22-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
+- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:26-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
 - **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing is trusted until you choose **Yes**, which pre-fills `loopback, uniquelocal`; the test then offers one-click buttons to narrow it to your proxy's exact address or network), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
@@ -105,7 +105,7 @@ flowchart TB
     end
 
     subgraph DecaTone Hardened Docker Container
-        ESP <-->|"WSS (Mozilla/Local CA): Signaling & E2EE Codec Frames"| Server["Node.js 22 / TS Switchboard"]
+        ESP <-->|"WSS (Mozilla/Local CA): Signaling & E2EE Codec Frames"| Server["Node.js 26 / TS Switchboard"]
         Server <--> DB[("decatone.db SQLite WAL")]
         Server <--> TLS["Unified TLS Manager (Proxy / ACME / Local CA)"]
         Server <--> TTS["Local Piper & Kokoro ONNX TTS + eSpeak-NG"]
@@ -156,7 +156,7 @@ cd DecaTone
 ./install.sh
 ```
 
-Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:22-trixie-slim` (Debian 13)):
+Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:26-trixie-slim` (Debian 13)):
 - **`tylerhats/decatone:1.4.3`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 - Mirrored on GitHub Container Registry as **`ghcr.io/tylerhats/decatone`** with the same tags.
