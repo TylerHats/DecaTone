@@ -1031,7 +1031,7 @@ router.get('/update/check', async (req: AuthenticatedRequest, res: Response) => 
     const channel = channelRow?.value || 'stable';
 
     const installedVersionRow = await queryOne<any>('SELECT value FROM system_settings WHERE key = "installed_version"');
-    const installedVersion = installedVersionRow?.value || '1.4.3';
+    const installedVersion = installedVersionRow?.value || '1.4.4';
 
     let targetVersion = installedVersion;
     let latestReleaseInfo: any = null;
