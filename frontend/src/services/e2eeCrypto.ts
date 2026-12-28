@@ -1692,7 +1692,7 @@ export class CallE2eeSession {
     return true;
   }
 
-  public async encryptCodecFrame(payload: Uint8Array, codecId: number): Promise<Uint8Array> {
+  public async encryptCodecFrame(payload: Uint8Array, codecId: number): Promise<Uint8Array<ArrayBuffer>> {
     if (!this.mediaActiveKey) {
       throw new Error('Media key not established');
     }
@@ -1734,7 +1734,7 @@ export class CallE2eeSession {
     return frame;
   }
 
-  public async encryptPcmFrame(int16Buffer: Int16Array): Promise<Uint8Array> {
+  public async encryptPcmFrame(int16Buffer: Int16Array): Promise<Uint8Array<ArrayBuffer>> {
     const pcmBytes = new Uint8Array(int16Buffer.buffer, int16Buffer.byteOffset, int16Buffer.byteLength);
     return this.encryptCodecFrame(pcmBytes, CALL_CODEC_PCM16);
   }

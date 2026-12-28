@@ -151,7 +151,7 @@ async function runTests() {
       await tlsManagerService.applyTrustProxy();
       assert(app.get('trust proxy') === 1, 'TRUST_PROXY env hop count is still honoured');
       assert(warnings.some((w) => w.includes('TRUST_PROXY=1 is a hop count')), 'env hop count logs a deprecation warning');
-      const row: any = await (await import('../db/connection')).queryOne("SELECT value FROM system_settings WHERE key = 'trust_proxy'");
+      const row: any = await queryOne("SELECT value FROM system_settings WHERE key = 'trust_proxy'");
       assert(row.value === 'false', 'env value is never written to the database');
     } finally {
       delete process.env.TRUST_PROXY;
