@@ -3,7 +3,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="DecaTone Logo" width="180" style="border-radius: 20px; box-shadow: 0 0 25px rgba(14, 165, 233, 0.4);" />
 
-  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.3)</h3>
+  <h3>End-to-End Encrypted Vintage Rotary Telephone VoIP Switch &amp; IoT System (v1.4.4)</h3>
 
   <p>
     <a href="https://github.com/TylerHats/DecaTone/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/DecaTone?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
@@ -157,7 +157,7 @@ cd DecaTone
 ```
 
 Multi-arch container image (`linux/amd64` & `linux/arm64` on `node:26-trixie-slim` (Debian 13)):
-- **`tylerhats/decatone:1.4.3`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
+- **`tylerhats/decatone:1.4.4`** (Pinned Release; `:1.4` and `:1` track the latest patch / minor)
 - **`tylerhats/decatone:latest`** (Latest Stable)
 - Mirrored on GitHub Container Registry as **`ghcr.io/tylerhats/decatone`** with the same tags.
 
