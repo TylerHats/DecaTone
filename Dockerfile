@@ -1,6 +1,6 @@
 # Base images are pinned by digest; Dependabot's docker updater keeps them current.
 # Stage 1: Build Frontend & Backend
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS builder
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS builder
 
 WORKDIR /app
 ENV npm_config_onnxruntime_node_install_cuda=skip
@@ -31,7 +31,7 @@ RUN npm run build
 RUN cd backend && npm prune --omit=dev --no-audit --no-fund
 
 # Stage 2: Minimal, Hardened Debian 13 (trixie) Slim Runtime Image (glibc for Piper & Kokoro ONNX)
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS runner
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
