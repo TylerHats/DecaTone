@@ -11,9 +11,9 @@
   },
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
-    "@noble/curves": "^2.5.1",
+    "@noble/curves": "^2.5.2",
     "@noble/hashes": "^2.4.0",
-    "lucide-react": "^1.91.0",
+    "lucide-react": "^1.96.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-router-dom": "^7.18.8"
