@@ -55,7 +55,7 @@ DecaTone collects only the data required to operate private extensions, pair rot
 - **Browser LocalStorage & Session Memory**: Client UI preferences may be stored in \`localStorage\`, while unwrapped voicemail private keys are held in volatile client memory during active sessions to decrypt voicemails locally in your browser.
 
 ## 4. Local Speech Synthesis & External Network Services
-- **100% Local Server-Side TTS**: Spoken operator prompts, pairing codes, speaking clock announcements, and service messages are synthesized **entirely locally** on this server (via Piper Neural ONNX models, local \`espeak-ng\`, or the built-in formant synthesizer). **Zero speech text or voice audio is sent to Google Translate or external cloud TTS APIs.** Admin-initiated voice model downloads fetch open-source Piper \`.onnx\` voice files from Hugging Face once and run offline thereafter.
+- **100% Local Server-Side TTS**: Spoken operator prompts, pairing codes, speaking clock announcements, and service messages are synthesized **entirely locally** on this server (via Kokoro-82M Neural ONNX models, local \`espeak-ng\`, or the built-in formant synthesizer). **Zero speech text or voice audio is sent to Google Translate or external cloud TTS APIs.** Admin-initiated voice model downloads fetch Apache-2.0 Kokoro ONNX weights once and run offline thereafter.
 - **\`711\` Automated Weather Line**: Only when a user dials \`711\`, the server performs an HTTPS IP geolocation lookup (\`https://ipwho.is\`) using the caller's public IP (or server IP for LAN clients) to determine approximate latitude/longitude/city, followed by an HTTPS forecast request to **Open-Meteo** (\`https://api.open-meteo.com\`). No user identity or extension number is transmitted.
 - **Optional Admin Integrations**:
   - **SMTP Email**: If configured by the administrator, outbound emails (password resets, welcome notices, missed call alerts, and voicemail alerts—metadata only, never decrypted audio) are sent through the configured SMTP server.
@@ -787,7 +787,7 @@ export async function runMigrations() {
       ['tls_acme_staging', 'false'],
       ['tls_local_ca_hosts', ''],
       ['trust_proxy', 'false'],
-      ['tts_engine', 'piper'],
+      ['tts_engine', 'kokoro'],
       ['system_timezone', 'UTC'],
       ['weather_units', 'imperial'],
       ['weather_location', ''],

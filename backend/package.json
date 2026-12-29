@@ -2,7 +2,7 @@
   "name": "decatone-backend",
   "version": "1.4.4",
   "description": "Backend Telephone Switch, Call Signaling, Audio Router, and API Server for DecaTone",
-  "license": "GPL-3.0-only",
+  "license": "AGPL-3.0-or-later",
   "main": "dist/server.js",
   "scripts": {
     "build": "tsc",

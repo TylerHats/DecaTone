@@ -1,15 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import https from 'https';
-import os from 'os';
-import crypto from 'crypto';
 import { spawn, spawnSync } from 'child_process';
-import * as tar from 'tar';
-import { KOKORO_DIR, PIPER_DIR, TTS_VOICES_DIR, ensureDirectories } from '../config/paths';
+import { KOKORO_DIR, ensureDirectories } from '../config/paths';
 import { execute, query, queryOne } from '../db/connection';
 import { VoicemailCryptoService } from './voicemailCryptoService';
 
-export type TtsEngineType = 'piper' | 'kokoro' | 'espeak' | 'procedural';
+export type TtsEngineType = 'kokoro' | 'espeak' | 'procedural';
 
 export interface VoiceCatalogEntry {
   id: string;
@@ -18,7 +14,6 @@ export interface VoiceCatalogEntry {
   engine: TtsEngineType;
   locale: string;
   gender: 'female' | 'male' | 'neutral';
-  hfSubpath?: string;
   kokoroVoiceId?: string;
   espeakVoice?: string;
 }
@@ -36,54 +31,7 @@ export interface TtsDownloadState {
 }
 
 export const AVAILABLE_VOICES: VoiceCatalogEntry[] = [
-  // Piper Neural ONNX Voices (Recommended Lightweight Default)
-  {
-    id: 'en_US-lessac-medium',
-    name: 'Lessac — US Female Central Office Operator',
-    description: 'Piper Neural ONNX — warm, articulate North American switchboard operator (~65 MB).',
-    engine: 'piper',
-    locale: 'en-US',
-    gender: 'female',
-    hfSubpath: 'en/en_US/lessac/medium/en_US-lessac-medium'
-  },
-  {
-    id: 'en_US-amy-medium',
-    name: 'Amy — US Female Clear Modern',
-    description: 'Piper Neural ONNX — crisp, natural modern American English (~65 MB).',
-    engine: 'piper',
-    locale: 'en-US',
-    gender: 'female',
-    hfSubpath: 'en/en_US/amy/medium/en_US-amy-medium'
-  },
-  {
-    id: 'en_US-ryan-medium',
-    name: 'Ryan — US Male Broadcast Announcer',
-    description: 'Piper Neural ONNX — authoritative American broadcast announcer (~65 MB).',
-    engine: 'piper',
-    locale: 'en-US',
-    gender: 'male',
-    hfSubpath: 'en/en_US/ryan/medium/en_US-ryan-medium'
-  },
-  {
-    id: 'en_GB-alba-medium',
-    name: 'Alba — UK GPO Female Operator',
-    description: 'Piper Neural ONNX — classic British General Post Office exchange cadence (~65 MB).',
-    engine: 'piper',
-    locale: 'en-GB',
-    gender: 'female',
-    hfSubpath: 'en/en_GB/alba/medium/en_GB-alba-medium'
-  },
-  {
-    id: 'en_GB-alan-medium',
-    name: 'Alan — UK GPO Male Operator',
-    description: 'Piper Neural ONNX — British male speaking clock & time announcer (~65 MB).',
-    engine: 'piper',
-    locale: 'en-GB',
-    gender: 'male',
-    hfSubpath: 'en/en_GB/alan/medium/en_GB-alan-medium'
-  },
-
-  // Kokoro-82M Neural ONNX Voices (Optional High-Naturalness Engine)
+  // Kokoro-82M Neural ONNX Voices (Default High-Naturalness Engine)
   {
     id: 'kokoro_af_heart',
     name: 'Heart — US Female Natural Warm',
@@ -180,85 +128,6 @@ export const AVAILABLE_VOICES: VoiceCatalogEntry[] = [
 // Native ESM dynamic importer compatible with TypeScript module: "CommonJS"
 const dynamicImport = new Function('m', 'return import(m)') as (m: string) => Promise<any>;
 
-function downloadHttpsFile(
-  url: string,
-  destPath: string,
-  redirectsLeft = 5,
-  onProgress?: (loaded: number, total: number) => void
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (!url.startsWith('https://')) {
-      return reject(new Error('Only HTTPS downloads are permitted'));
-    }
-
-    const req = https.get(
-      url,
-      {
-        headers: { 'User-Agent': 'DecaTone-Local-TTS/1.3' },
-        timeout: 120000
-      },
-      (res) => {
-        if (
-          res.statusCode &&
-          [301, 302, 303, 307, 308].includes(res.statusCode) &&
-          res.headers.location
-        ) {
-          res.resume();
-          if (redirectsLeft <= 0) {
-            return reject(new Error('Too many redirects while downloading voice model'));
-          }
-          const nextUrl = new URL(res.headers.location, url).toString();
-          downloadHttpsFile(nextUrl, destPath, redirectsLeft - 1, onProgress).then(resolve).catch(reject);
-          return;
-        }
-
-        if (res.statusCode !== 200) {
-          res.resume();
-          return reject(new Error(`Download failed with HTTP ${res.statusCode}`));
-        }
-
-        const totalBytes = parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
-        let loadedBytes = 0;
-
-        const tmpPath = `${destPath}.part`;
-        const fileStream = fs.createWriteStream(tmpPath);
-
-        res.on('data', (chunk: Buffer) => {
-          loadedBytes += chunk.length;
-          onProgress?.(loadedBytes, totalBytes);
-        });
-
-        res.pipe(fileStream);
-
-        fileStream.on('finish', () => {
-          fileStream.close(() => {
-            try {
-              fs.renameSync(tmpPath, destPath);
-              resolve();
-            } catch (err) {
-              reject(err);
-            }
-          });
-        });
-
-        fileStream.on('error', (err) => {
-          try { fs.unlinkSync(tmpPath); } catch {}
-          reject(err);
-        });
-      }
-    );
-
-    req.on('timeout', () => {
-      req.destroy(new Error('HTTPS download timed out'));
-    });
-
-    req.on('error', (err) => {
-      try { fs.unlinkSync(`${destPath}.part`); } catch {}
-      reject(err);
-    });
-  });
-}
-
 function hasCachedKokoroModelOnDisk(dir: string): boolean {
   if (!fs.existsSync(dir)) return false;
   try {
@@ -310,26 +179,6 @@ export class TtsAudioService {
     return { ...this.downloadState };
   }
 
-  public static resolvePiperBinary(): string | null {
-    const bundledCandidates = [
-      path.join(PIPER_DIR, 'piper', 'piper'),
-      path.join(PIPER_DIR, 'piper')
-    ];
-    for (const candidate of bundledCandidates) {
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {}
-    }
-
-    const whichRes = spawnSync('which', ['piper'], { encoding: 'utf8', timeout: 2000 });
-    if (whichRes.status === 0 && whichRes.stdout.trim()) {
-      return whichRes.stdout.trim();
-    }
-    return null;
-  }
-
   public static resolveEspeakBinary(): string | null {
     if (this.cachedEspeakBin !== undefined) {
       return this.cachedEspeakBin;
@@ -343,12 +192,6 @@ export class TtsAudioService {
     }
     this.cachedEspeakBin = null;
     return null;
-  }
-
-  public static isPiperModelInstalled(voiceId: string): boolean {
-    const onnxPath = path.join(TTS_VOICES_DIR, `${voiceId}.onnx`);
-    const jsonPath = path.join(TTS_VOICES_DIR, `${voiceId}.onnx.json`);
-    return fs.existsSync(onnxPath) && fs.existsSync(jsonPath);
   }
 
   public static isKokoroModelInstalled(): boolean {
@@ -366,17 +209,17 @@ export class TtsAudioService {
       const voiceId =
         map['tts_voice'] && AVAILABLE_VOICES.some((v) => v.id === map['tts_voice'])
           ? map['tts_voice']
-          : 'en_US-lessac-medium';
+          : 'kokoro_af_heart';
 
       const voiceMeta = AVAILABLE_VOICES.find((v) => v.id === voiceId) || AVAILABLE_VOICES[0];
       const rawEngine = (map['tts_engine'] || '').trim().toLowerCase();
-      const engine: TtsEngineType = ['piper', 'kokoro', 'espeak', 'procedural'].includes(rawEngine)
+      const engine: TtsEngineType = ['kokoro', 'espeak', 'procedural'].includes(rawEngine)
         ? (rawEngine as TtsEngineType)
         : voiceMeta.engine;
 
       return { engine, voiceId };
     } catch {
-      return { engine: 'piper', voiceId: 'en_US-lessac-medium' };
+      return { engine: 'kokoro', voiceId: 'kokoro_af_heart' };
     }
   }
 
@@ -390,7 +233,7 @@ export class TtsAudioService {
     let nextEngine: TtsEngineType = current.engine;
     let nextVoiceId: string = current.voiceId;
 
-    if (opts.engine && ['piper', 'kokoro', 'espeak', 'procedural'].includes(String(opts.engine).trim().toLowerCase())) {
+    if (opts.engine && ['kokoro', 'espeak', 'procedural'].includes(String(opts.engine).trim().toLowerCase())) {
       nextEngine = String(opts.engine).trim().toLowerCase() as TtsEngineType;
     }
 
@@ -427,7 +270,6 @@ export class TtsAudioService {
   public static async getTtsStatus() {
     ensureDirectories();
     const { engine: configuredEngine, voiceId: selectedVoice } = await this.getPreferredConfig();
-    const piperBin = this.resolvePiperBinary();
     const espeakBin = this.resolveEspeakBinary();
     const kokoroInstalled = this.isKokoroModelInstalled();
 
@@ -443,15 +285,6 @@ export class TtsAudioService {
         activeVoiceInstalled = false;
         activeEngine = espeakBin ? 'espeak' : 'procedural';
       }
-    } else if (configuredEngine === 'piper') {
-      const modelReady = this.isPiperModelInstalled(selectedMeta.id);
-      if (piperBin && modelReady && selectedMeta.engine === 'piper') {
-        activeEngine = 'piper';
-        activeVoiceInstalled = true;
-      } else {
-        activeVoiceInstalled = false;
-        activeEngine = espeakBin ? 'espeak' : 'procedural';
-      }
     } else if (configuredEngine === 'espeak') {
       activeVoiceInstalled = !!espeakBin;
       activeEngine = espeakBin ? 'espeak' : 'procedural';
@@ -462,9 +295,7 @@ export class TtsAudioService {
 
     const mappedVoices = AVAILABLE_VOICES.map((v) => {
       let installed = true;
-      if (v.engine === 'piper') {
-        installed = this.isPiperModelInstalled(v.id);
-      } else if (v.engine === 'kokoro') {
+      if (v.engine === 'kokoro') {
         installed = kokoroInstalled;
       } else if (v.engine === 'espeak') {
         installed = !!espeakBin;
@@ -478,7 +309,6 @@ export class TtsAudioService {
         locale: v.locale,
         gender: v.gender,
         installed,
-        requiresPiperBinary: v.engine === 'piper' && !piperBin,
         active: v.id === selectedVoice
       };
     });
@@ -490,7 +320,6 @@ export class TtsAudioService {
       selectedVoice,
       voice: selectedVoice,
       activeVoiceInstalled,
-      piperInstalled: !!piperBin,
       kokoroInstalled,
       kokoroLoadedInRam: !!this.kokoroInstance,
       espeakInstalled: !!espeakBin,
@@ -498,148 +327,6 @@ export class TtsAudioService {
       voices: mappedVoices,
       availableVoices: mappedVoices
     };
-  }
-
-  public static async ensurePiperBinaryInstalled(onProgress?: (loaded: number, total: number) => void): Promise<string | null> {
-    const existing = this.resolvePiperBinary();
-    if (existing) return existing;
-
-    if (os.platform() !== 'linux') {
-      return null;
-    }
-
-    const arch = os.arch();
-    let archiveName = '';
-    let expectedHash = '';
-    if (arch === 'x64') {
-      archiveName = 'piper_linux_x86_64.tar.gz';
-      expectedHash = (process.env.PIPER_SHA256_X64 || 'a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992').trim().toLowerCase();
-    } else if (arch === 'arm64') {
-      archiveName = 'piper_linux_aarch64.tar.gz';
-      expectedHash = (process.env.PIPER_SHA256_ARM64 || 'fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb').trim().toLowerCase();
-    } else return null;
-
-    ensureDirectories();
-    const tarballUrl = `https://github.com/rhasspy/piper/releases/download/2023.11.14-2/${archiveName}`;
-    const tempTar = path.join(PIPER_DIR, archiveName);
-
-    try {
-      await downloadHttpsFile(tarballUrl, tempTar, 5, onProgress);
-      const actualHash = await new Promise<string>((resolve, reject) => {
-        const hash = crypto.createHash('sha256');
-        const rs = fs.createReadStream(tempTar);
-        rs.on('data', (chunk) => hash.update(chunk));
-        rs.on('end', () => resolve(hash.digest('hex').toLowerCase()));
-        rs.on('error', reject);
-      });
-      if (!expectedHash || actualHash !== expectedHash) {
-        throw new Error(`Piper binary checksum mismatch (expected ${expectedHash}, got ${actualHash})`);
-      }
-      await tar.x({
-        file: tempTar,
-        cwd: PIPER_DIR,
-        strict: true,
-        filter: (entryPath, entry) => {
-          const normalized = entryPath.replace(/\\/g, '/');
-          if (path.isAbsolute(normalized) || normalized.startsWith('/') || normalized.split('/').includes('..')) {
-            return false;
-          }
-          const entryType = (entry as any)?.type;
-          // Reject all symlinks and hardlinks during archive extraction
-          if (entryType !== 'File' && entryType !== 'Directory') {
-            return false;
-          }
-          return true;
-        }
-      });
-      const piperBin = path.join(PIPER_DIR, 'piper', 'piper');
-      if (fs.existsSync(piperBin)) {
-        fs.chmodSync(piperBin, 0o755);
-        return piperBin;
-      }
-    } catch (err) {
-      console.warn('[TTS] Standalone Piper binary bootstrap failed:', err);
-    } finally {
-      try { if (fs.existsSync(tempTar)) fs.unlinkSync(tempTar); } catch {}
-    }
-
-    return this.resolvePiperBinary();
-  }
-
-  public static async downloadPiperVoiceModel(voiceId: string, bootstrapBinary = true): Promise<{ voiceId: string; piperReady: boolean }> {
-    const entry = AVAILABLE_VOICES.find((v) => v.id === voiceId && v.engine === 'piper');
-    if (!entry || !entry.hfSubpath) {
-      throw new Error(`Voice '${voiceId}' is not a downloadable Piper neural model`);
-    }
-
-    ensureDirectories();
-    this.downloadState = {
-      status: 'downloading',
-      engine: 'piper',
-      voiceId,
-      progress: 2,
-      file: 'Initializing Piper setup...',
-      loadedBytes: 0,
-      totalBytes: 0,
-      message: `Downloading Piper voice '${entry.name}'...`,
-      error: null
-    };
-
-    try {
-      if (bootstrapBinary && !this.resolvePiperBinary()) {
-        this.downloadState.file = 'Piper runtime binary';
-        await this.ensurePiperBinaryInstalled((loaded, total) => {
-          const pct = total > 0 ? Math.min(40, Math.round((loaded / total) * 40)) : 20;
-          this.downloadState.loadedBytes = loaded;
-          this.downloadState.totalBytes = total;
-          this.downloadState.progress = pct;
-        });
-      }
-
-      const baseUrl = `https://huggingface.co/rhasspy/piper-voices/resolve/main/${entry.hfSubpath}`;
-      const onnxDest = path.join(TTS_VOICES_DIR, `${entry.id}.onnx`);
-      const jsonDest = path.join(TTS_VOICES_DIR, `${entry.id}.onnx.json`);
-
-      this.downloadState.file = `${entry.id}.onnx.json`;
-      this.downloadState.progress = 42;
-      await downloadHttpsFile(`${baseUrl}.onnx.json`, jsonDest);
-
-      this.downloadState.file = `${entry.id}.onnx`;
-      await downloadHttpsFile(`${baseUrl}.onnx`, onnxDest, 5, (loaded, total) => {
-        const pct = total > 0 ? 45 + Math.round((loaded / total) * 55) : 70;
-        this.downloadState.loadedBytes = loaded;
-        this.downloadState.totalBytes = total;
-        this.downloadState.progress = Math.min(99, pct);
-      });
-
-      const ready = !!this.resolvePiperBinary() && this.isPiperModelInstalled(entry.id);
-      this.downloadState = {
-        status: ready ? 'ready' : 'error',
-        engine: 'piper',
-        voiceId: entry.id,
-        progress: ready ? 100 : 0,
-        file: `${entry.id}.onnx`,
-        loadedBytes: 0,
-        totalBytes: 0,
-        message: ready ? `Piper model '${entry.id}' is ready.` : 'Piper binary or model verification failed.',
-        error: ready ? null : 'Piper binary missing for current architecture'
-      };
-      this.ttsCache.clear();
-      return { voiceId: entry.id, piperReady: ready };
-    } catch (err: any) {
-      this.downloadState = {
-        status: 'error',
-        engine: 'piper',
-        voiceId,
-        progress: 0,
-        file: '',
-        loadedBytes: 0,
-        totalBytes: 0,
-        message: 'Download failed',
-        error: err?.message || 'Failed to download Piper voice model'
-      };
-      throw err;
-    }
   }
 
   private static scheduleKokoroUnload(): void {
@@ -775,7 +462,7 @@ export class TtsAudioService {
     const rawVoice = opts.voiceId ? String(opts.voiceId).trim() : '';
     const rawEngine = opts.engine ? String(opts.engine).trim().toLowerCase() : '';
     const voiceMeta = rawVoice ? AVAILABLE_VOICES.find((v) => v.id === rawVoice) : undefined;
-    const targetEngine = (rawEngine || voiceMeta?.engine || 'piper') as TtsEngineType;
+    const targetEngine = (rawEngine || voiceMeta?.engine || 'kokoro') as TtsEngineType;
 
     if (targetEngine === 'kokoro') {
       this.ensureKokoroLoaded()
@@ -783,13 +470,6 @@ export class TtsAudioService {
           this.ttsCache.clear();
         })
         .catch((err) => console.warn('[TTS Kokoro Download Error]:', err?.message || err));
-      return { started: true, downloadState: this.getDownloadState() };
-    }
-
-    if (targetEngine === 'piper') {
-      const targetVoiceId = voiceMeta?.engine === 'piper' ? voiceMeta.id : 'en_US-lessac-medium';
-      this.downloadPiperVoiceModel(targetVoiceId, true)
-        .catch((err) => console.warn('[TTS Piper Download Error]:', err?.message || err));
       return { started: true, downloadState: this.getDownloadState() };
     }
 
@@ -994,7 +674,7 @@ export class TtsAudioService {
 
   /**
    * Synthesizes spoken audio locally as 16kHz 16-bit Mono Linear PCM:
-   * Supports Kokoro Neural ONNX (if selected & cached), Piper Neural ONNX, eSpeak-NG, and Procedural Klatt fallback.
+   * Supports Kokoro Neural ONNX (if selected & cached), eSpeak-NG, and Procedural Klatt fallback.
    */
   public static sanitizeTtsText(rawText: string, maxLen = 1000): string {
     return String(rawText || '')
@@ -1036,19 +716,7 @@ export class TtsAudioService {
       }
     }
 
-    // 2. Piper Neural ONNX Engine (if selected & installed)
-    if ((!pcm || pcm.length === 0) && targetEngine === 'piper' && voiceEntry.engine === 'piper') {
-      const piperBin = this.resolvePiperBinary();
-      if (piperBin && this.isPiperModelInstalled(voiceEntry.id)) {
-        try {
-          pcm = await this.synthesizeWithPiper(piperBin, voiceEntry.id, cleanText);
-        } catch (err) {
-          console.warn('[TTS] Local Piper synthesis failed, falling back:', err);
-        }
-      }
-    }
-
-    // 3. eSpeak-NG Local Formant Fallback (unless explicitly requesting procedural)
+    // 2. eSpeak-NG Local Formant Fallback (unless explicitly requesting procedural)
     if ((!pcm || pcm.length === 0) && targetEngine !== 'procedural') {
       const espeakBin = this.resolveEspeakBinary();
       if (espeakBin) {
@@ -1100,55 +768,6 @@ export class TtsAudioService {
     const floats: Float32Array = rawAudio.audio;
     const rate: number = rawAudio.sampling_rate || 24000;
     return VoicemailCryptoService.resampleFloatMonoTo16kS16le(floats, rate, this.SAMPLE_RATE);
-  }
-
-  private static synthesizeWithPiper(piperBin: string, voiceId: string, text: string): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      const onnxPath = path.join(TTS_VOICES_DIR, `${voiceId}.onnx`);
-      const jsonPath = path.join(TTS_VOICES_DIR, `${voiceId}.onnx.json`);
-
-      let modelSampleRate = 22050;
-      try {
-        const cfg = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-        if (cfg?.audio?.sample_rate) {
-          modelSampleRate = Number(cfg.audio.sample_rate) || 22050;
-        }
-      } catch {}
-
-      const piperDir = path.dirname(piperBin);
-      const env = {
-        ...process.env,
-        LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH ? `${piperDir}:${process.env.LD_LIBRARY_PATH}` : piperDir
-      };
-
-      const proc = spawn(piperBin, ['--model', onnxPath, '--output-raw'], { env });
-      const chunks: Buffer[] = [];
-
-      const killTimer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        reject(new Error('Piper synthesis timed out'));
-      }, 15000);
-
-      proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-      proc.stderr.on('data', () => {});
-      proc.on('error', (err) => {
-        clearTimeout(killTimer);
-        reject(err);
-      });
-      proc.on('close', (code) => {
-        clearTimeout(killTimer);
-        if (code !== 0) {
-          return reject(new Error(`Piper exited with code ${code}`));
-        }
-        const rawS16 = Buffer.concat(chunks);
-        const resampled = VoicemailCryptoService.resampleS16leMono(rawS16, modelSampleRate, this.SAMPLE_RATE);
-        resolve(resampled);
-      });
-
-      proc.stdin.on('error', () => {});
-      proc.stdin.write(text + '\n');
-      proc.stdin.end();
-    });
   }
 
   private static synthesizeWithEspeak(espeakBin: string, voiceCode: string, text: string): Promise<Buffer> {

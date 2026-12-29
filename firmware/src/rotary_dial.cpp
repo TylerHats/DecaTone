@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #include "rotary_dial.h"
 #include "provisioning.h"
 #include <esp_timer.h>

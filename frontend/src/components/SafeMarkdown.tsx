@@ -2,14 +2,17 @@ import React from 'react';
 
 export const OPEN_SOURCE_LICENSES_MARKDOWN = `# Open-Source Licenses & Attributions
 
-## DecaTone Core License — GNU General Public License v3.0 (GPL-3.0)
+## DecaTone Core License — Split AGPL-3.0-or-later / GPL-3.0-or-later
 
-DecaTone (Backend Switchboard, Web Frontend, and ESP32-S3 Rotary Phone Firmware) is free and open-source software licensed under the **GNU General Public License v3.0 (GPL-3.0-only)**.
+Copyright (C) 2026 Tyler Hatfield.
 
-- You are free to run, study, share, and modify the software under the terms of the GNU GPL v3.0.
-- Any distributed modifications or derivative works must remain licensed under the GNU GPL v3.0 with complete corresponding source code made available.
+- **Backend Switchboard, Web Frontend & Docker Image:** **GNU Affero General Public License v3.0 or later (\`AGPL-3.0-or-later\`)**.
+- **ESP32-S3 Rotary Phone Firmware:** **GNU General Public License v3.0 or later (\`GPL-3.0-or-later\`)**.
+
+- You are free to run, study, share, and modify the software under the terms of the applicable GNU license.
+- Any distributed modifications or derivative works must remain under the same license with complete corresponding source code made available.
 - This software is distributed **WITHOUT ANY WARRANTY**, without even the implied warranty of **MERCHANTABILITY** or **FITNESS FOR A PARTICULAR PURPOSE**, and **WITHOUT EMERGENCY (911/E911) CALLING CAPABILITY**.
-- Full license text: [https://www.gnu.org/licenses/gpl-3.0.html](https://www.gnu.org/licenses/gpl-3.0.html)
+- Full license texts: [https://www.gnu.org/licenses/agpl-3.0.html](https://www.gnu.org/licenses/agpl-3.0.html) and [https://www.gnu.org/licenses/gpl-3.0.html](https://www.gnu.org/licenses/gpl-3.0.html)
 
 ---
 
@@ -21,7 +24,7 @@ DecaTone builds upon the following open-source libraries, runtimes, and communit
 - **Express** — Copyright (c) OpenJS Foundation and contributors. Licensed under the **MIT License** ([https://expressjs.com](https://expressjs.com)).
 - **SQLite3 & node-sqlite3** — Public Domain (SQLite core) and **BSD-3-Clause License** (Node bindings, TryGhost / MapBox) ([https://www.sqlite.org](https://www.sqlite.org)).
 - **ws (WebSockets for Node.js)** — Copyright (c) Einar Otto Stangvik and contributors. Licensed under the **MIT License** ([https://github.com/websockets/ws](https://github.com/websockets/ws)).
-- **Piper TTS / eSpeak-NG** — Local neural text-to-speech engine by Rhasspy / Open Home Foundation (**MIT License**) with phonemization data from **eSpeak-NG** (**GPL-3.0 License**) ([https://github.com/rhasspy/piper](https://github.com/rhasspy/piper)).
+- **Kokoro-82M Neural ONNX / eSpeak-NG** — Local neural text-to-speech via \`kokoro-js\` (**Apache-2.0 License**) and \`Kokoro-82M-v1.0-ONNX\` (**Apache-2.0 License**), with fallback formant synthesis from **eSpeak-NG** (**GPL-3.0 License**).
 - **Open-Meteo Weather API** — Weather forecast data for service line \`711\` provided by Open-Meteo under **CC BY 4.0** attribution ([https://open-meteo.com](https://open-meteo.com)).
 - **ESP-IDF / ArduinoJson** — Espressif IoT Development Framework (**Apache License 2.0**, Espressif Systems) and **ArduinoJson** by Benoit Blanchon (**MIT License**) ([https://arduinojson.org](https://arduinojson.org)).
 - **Lucide Icons** — Copyright (c) Lucide Contributors. Licensed under the **ISC License** ([https://lucide.dev](https://lucide.dev)).

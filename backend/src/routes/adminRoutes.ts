@@ -1384,7 +1384,7 @@ router.post('/smtp/test', async (req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-// 8. Dual Local TTS Management (Piper + Optional Kokoro + eSpeak-NG)
+// 8. Local TTS Management (Kokoro Neural ONNX + eSpeak-NG)
 router.get('/tts', async (_req: AuthenticatedRequest, res: Response) => {
   try {
     const status = await TtsAudioService.getTtsStatus();
@@ -1458,7 +1458,7 @@ router.post('/tts/preview', async (req: AuthenticatedRequest, res: Response) => 
     const voiceId = rawVoice ? String(rawVoice).trim() : undefined;
     const rawEngine = req.body.engine ? String(req.body.engine).trim().toLowerCase() : undefined;
     const overrideEngine =
-      rawEngine && ['piper', 'kokoro', 'espeak', 'procedural'].includes(rawEngine)
+      rawEngine && ['kokoro', 'espeak', 'procedural'].includes(rawEngine)
         ? (rawEngine as TtsEngineType)
         : undefined;
 

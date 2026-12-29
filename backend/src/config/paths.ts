@@ -19,7 +19,6 @@ export const BRANDING_DIR = path.join(DATA_DIR, 'branding');
 export const FIRMWARE_DIR = path.join(DATA_DIR, 'firmware');
 export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 export const TTS_VOICES_DIR = path.join(DATA_DIR, 'tts_voices');
-export const PIPER_DIR = path.join(DATA_DIR, 'piper');
 export const KOKORO_DIR = path.join(DATA_DIR, 'tts-kokoro');
 export const TLS_DIR = path.join(DATA_DIR, 'tls');
 
@@ -36,7 +35,6 @@ export function ensureDirectories(): void {
     FIRMWARE_DIR,
     BACKUPS_DIR,
     TTS_VOICES_DIR,
-    PIPER_DIR,
     KOKORO_DIR,
     TLS_DIR
   ];

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #include "ota_updater.h"
 #include "provisioning.h"
 #include "e2ee_crypto.h"

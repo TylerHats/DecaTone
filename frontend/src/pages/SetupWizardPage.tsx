@@ -23,13 +23,6 @@ interface SetupWizardPageProps {
 }
 
 const FALLBACK_VOICES_BY_ENGINE: Record<string, { id: string; label: string }[]> = {
-  piper: [
-    { id: 'en_US-lessac-medium', label: 'Lessac — US Female Central Office Operator' },
-    { id: 'en_US-amy-medium', label: 'Amy — US Female Clear Modern' },
-    { id: 'en_US-ryan-medium', label: 'Ryan — US Male Broadcast Announcer' },
-    { id: 'en_GB-alba-medium', label: 'Alba — UK GPO Female Operator' },
-    { id: 'en_GB-alan-medium', label: 'Alan — UK GPO Male Operator' }
-  ],
   kokoro: [
     { id: 'kokoro_af_heart', label: 'Heart — US Female Natural Warm' },
     { id: 'kokoro_af_bella', label: 'Bella — US Female Expressive Operator' }
@@ -55,8 +48,8 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
   const [acknowledgedE911AndTerms, setAcknowledgedE911AndTerms] = useState(false);
 
   // Voice & Local Neural TTS OOBE choices
-  const [ttsEngine, setTtsEngine] = useState<'piper' | 'kokoro' | 'espeak'>('piper');
-  const [ttsVoice, setTtsVoice] = useState('en_US-lessac-medium');
+  const [ttsEngine, setTtsEngine] = useState<'kokoro' | 'espeak'>('kokoro');
+  const [ttsVoice, setTtsVoice] = useState('kokoro_af_heart');
   const [ttsStatus, setTtsStatus] = useState<any>(null);
   const [previewingTts, setPreviewingTts] = useState(false);
   const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
@@ -133,13 +126,13 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
         installed: Boolean(v.installed)
       }));
     }
-    return (FALLBACK_VOICES_BY_ENGINE[ttsEngine] || FALLBACK_VOICES_BY_ENGINE.piper).map((v) => ({
+    return (FALLBACK_VOICES_BY_ENGINE[ttsEngine] || FALLBACK_VOICES_BY_ENGINE.kokoro).map((v) => ({
       ...v,
       installed: ttsEngine === 'espeak'
     }));
   })();
 
-  const handleEngineSelect = (engine: 'piper' | 'kokoro' | 'espeak') => {
+  const handleEngineSelect = (engine: 'kokoro' | 'espeak') => {
     setTtsEngine(engine);
     const serverMatch = Array.isArray(ttsStatus?.voices)
       ? ttsStatus.voices.find((v: any) => v.engine === engine)
@@ -587,18 +580,12 @@ export const SetupWizardPage: React.FC<SetupWizardPageProps> = ({ onSetupComplet
               Powers 411 Speaking Clock, 711 Weather, 611 Diagnostics, and voicemail greetings locally with zero cloud calls. Switchable anytime in Admin Settings.
             </p>
 
-            <div className="grid-3" style={{ marginBottom: '0.85rem' }}>
+            <div className="grid-2" style={{ marginBottom: '0.85rem' }}>
               {[
-                {
-                  id: 'piper' as const,
-                  title: 'Piper Neural ONNX',
-                  badge: 'Lightweight Default',
-                  pros: '~65 MB download, crisp voice, fast on Raspberry Pi / small hosts.'
-                },
                 {
                   id: 'kokoro' as const,
                   title: 'Kokoro-82M ONNX',
-                  badge: 'Studio Voice',
+                  badge: 'Studio Voice Default',
                   pros: '~86 MB on-demand weights, ultra-natural prosody; auto-unloads after 10m idle.'
                 },
                 {
