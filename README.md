@@ -59,8 +59,8 @@
 - **`esp_timer` DRV8871 H-Bridge AC Bell Driver**: Hardware-timed `esp_timer` periodic callbacks drive complementary break-before-make outputs on **GPIO 7 (`IN1`)** and **GPIO 15 (`IN2`)** to ring polarized twin-gong mechanical bells (`10Hz–60Hz`, `20Hz` default) with customizable cadences (`traditional`, `double_ring`, `short_short_long`, `continuous`, custom) and acoustic mic RMS resonance sweep calibration.
 - **Intelligent Power Scaling**: Automatic CPU frequency scaling (`80MHz` on-hook idle → `240MHz` active telephony) and Wi-Fi modem sleep minimize standby heat.
 
-### 🗣️ Dual Local Offline Neural TTS Engine (Piper & Optional Kokoro)
-- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:26-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Piper Neural ONNX** (SHA-256 verified binary download, lightweight & fast default), optional **Kokoro-82M q8 Neural ONNX** (natural expressive prosody downloaded on demand with live progress UI), and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
+### 🗣️ Local Offline Neural TTS Engine (Kokoro-82M ONNX & eSpeak-NG)
+- **100% Self-Hosted Voice Prompts**: Runs on a native Debian slim (`node:26-trixie-slim` (Debian 13) glibc) runtime with `espeak-ng`, giving you a choice during initial setup or anytime in Admin Settings between **Kokoro-82M q8 Neural ONNX** (default, natural expressive prosody downloaded on demand with live progress UI) and **eSpeak-NG (`--stdin`) / Klatt Formant** — with zero cloud API keys or external voice data leakage.
 
 ### 🔐 Unified TLS Manager (`proxy`, `acme`, and `local_ca`)
 - **Reverse Proxy Mode (`proxy`, default)**: Clean HTTP backend for Nginx Proxy Manager, Caddy, or Traefik termination. The setup wizard and Admin Center ask whether DecaTone sits behind a proxy, which proxy addresses to trust (nothing is trusted until you choose **Yes**, which pre-fills `loopback, uniquelocal`; the test then offers one-click buttons to narrow it to your proxy's exact address or network), and include a live **Test proxy setup** check for client IPs, HTTPS, Host and WebSocket forwarding. See [docs/reverse-proxy.md](docs/reverse-proxy.md).
@@ -108,7 +108,7 @@ flowchart TB
         ESP <-->|"WSS (Mozilla/Local CA): Signaling & E2EE Codec Frames"| Server["Node.js 26 / TS Switchboard"]
         Server <--> DB[("decatone.db SQLite WAL")]
         Server <--> TLS["Unified TLS Manager (Proxy / ACME / Local CA)"]
-        Server <--> TTS["Local Piper & Kokoro ONNX TTS + eSpeak-NG"]
+        Server <--> TTS["Local Kokoro ONNX TTS + eSpeak-NG"]
         Server <--> OTAService["ECDSA P-256 + SHA-256 Signed OTA Engine"]
         Server <--> BackupEngine["WAL Backup & Safe Restore Daemon"]
         Server <--> MQTT["Home Assistant MQTT Broker"]
@@ -166,7 +166,7 @@ The container handles `SIGTERM`, so `docker stop` / `docker compose down` shut D
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/decatone`) and GitHub Container Registry (`ghcr.io/tylerhats/decatone`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
 ### 2. Initial Setup Wizard & Unified TLS
-1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Piper** default or **Kokoro Neural ONNX** downloaded on demand) and saving your **Account Recovery Key**.
+1. Browse to `http://localhost:4000` (or via your reverse proxy) and complete the Administrator Setup Wizard, selecting your preferred offline TTS engine (**Kokoro Neural ONNX** default or **eSpeak-NG**) and saving your **Account Recovery Key**.
 2. Open **Admin Center → Networking & TLS** to stay in Reverse Proxy mode (change the trusted proxy addresses and re-run **Test proxy setup**; see [docs/reverse-proxy.md](docs/reverse-proxy.md)), enable automatic Let's Encrypt ACME HTTP-01 TLS, or initialize the Private LAN Root CA (`local_ca`) and download `decatone-local-ca.crt`. For manual bare-host Certbot setup, `sudo ./setup-ssl.sh` is also available.
 
 ### 3. Environment Variable Reference
@@ -190,7 +190,6 @@ All variables are **optional**. Set them in a `.env` file next to `docker-compos
 | `SSL_CERT` / `SSL_KEY` | _(empty)_ | Paths to a PEM certificate and private key (both required and readable) for native HTTPS termination. When both exist they take precedence over ACME / Local CA credentials. |
 | `HTTPS_PORT` | `443` | Only used when validating the `Host` header port while building public URLs: `Host: name:<HTTPS_PORT>` is accepted in addition to `80`, `443` and `PORT`. It does not change the listening port (use `PORT`). Set it if your external HTTPS port is not 443. |
 | `SMTP_ALLOW_SELF_SIGNED` | `false` | Fallback for **Allow self-signed SMTP certificate** (`true`/`false`) when the setting has not been saved in Admin Center. Only enable for trusted internal mail servers. Other SMTP settings (host, port, user, password, from) are configured in Admin Center, not by environment variable. |
-| `PIPER_SHA256_X64` / `PIPER_SHA256_ARM64` | pinned hashes | Expected SHA-256 of the Piper TTS release archive downloaded on demand. Override only if you pin a different Piper build. |
 | `IS_DOCKER` / `DOCKER_CONTAINER` | auto | Set either to `true` to force "running in Docker" detection (which disables the automatic in-app server updater). `/.dockerenv` is detected automatically. |
 
 Example `.env`:
@@ -234,13 +233,14 @@ Full guides are maintained in the **[DecaTone GitHub Wiki](https://github.com/Ty
 
 ---
 
-## 📄 Copyright & License (GNU GPL v3.0)
+## 📄 Copyright & License (Split AGPL-3.0 / GPL-3.0)
 
-Copyright (C) DecaTone Contributors.
+Copyright (C) 2026 Tyler Hatfield.
 
-This program is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License** as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+- **Server, Web Dashboard & Docker Image** (everything outside `firmware/`): licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE).
+- **ESP32-S3 Firmware** (`firmware/`): licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [firmware/LICENSE](firmware/LICENSE).
 
-This program is distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**; without even the implied warranty of **MERCHANTABILITY** or **FITNESS FOR A PARTICULAR PURPOSE**. See the [GNU General Public License v3.0](LICENSE) for full details.
+This program is distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**; without even the implied warranty of **MERCHANTABILITY** or **FITNESS FOR A PARTICULAR PURPOSE**. Third-party licenses and notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 

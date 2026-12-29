@@ -503,8 +503,8 @@ async function runTests() {
     });
     assert(frReReq.status === 200 || frReReq.status === 201, 'Re-sending friend request after decline must succeed');
 
-    // Dual TTS routes
-    for (const eng of ['espeak', 'kokoro', 'piper']) {
+    // Local TTS routes
+    for (const eng of ['espeak', 'kokoro']) {
       const ttsPut = await fetch(`${baseUrl}/api/admin/tts`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Cookie: adminCookie },

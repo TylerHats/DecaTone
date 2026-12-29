@@ -120,13 +120,13 @@ async function runVerification() {
 
   // 3. Local TTS Service Verification (Zero Cloud Calls)
   console.log('\nTesting 100% Local TTS Engine & Audio Synthesis:');
-  assert(AVAILABLE_VOICES.length === 15, `Expected 15 local voices in catalog, got ${AVAILABLE_VOICES.length}`);
+  assert(AVAILABLE_VOICES.length === 10, `Expected 10 local voices in catalog, got ${AVAILABLE_VOICES.length}`);
   assert(
-    ['piper', 'kokoro', 'espeak'].every((eng) => AVAILABLE_VOICES.some((v) => v.engine === eng)),
-    'Catalog must expose piper, kokoro, and espeak engines'
+    ['kokoro', 'espeak'].every((eng) => AVAILABLE_VOICES.some((v) => v.engine === eng)),
+    'Catalog must expose kokoro and espeak engines'
   );
   const ttsStatus = await TtsAudioService.getTtsStatus();
-  assert(ttsStatus.voices.length === 15, 'getTtsStatus must expose all 15 voices');
+  assert(ttsStatus.voices.length === 10, 'getTtsStatus must expose all 10 voices');
 
   const proceduralPcm = await TtsAudioService.synthesizeSpeech('DecaTone operator test 1 2 3.', 'procedural_vintage');
   assert(proceduralPcm.length > 3200 && proceduralPcm.length % 2 === 0, 'Procedural formant speech must produce 16-bit PCM');

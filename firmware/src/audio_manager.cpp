@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #include "audio_manager.h"
 #include "rotary_dial.h"
 #include "bell_ringer.h"

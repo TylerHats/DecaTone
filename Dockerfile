@@ -30,17 +30,18 @@ RUN npm run build
 # Prune devDependencies to keep only production packages for runtime
 RUN cd backend && npm prune --omit=dev --no-audit --no-fund
 
-# Stage 2: Minimal, Hardened Debian 13 (trixie) Slim Runtime Image (glibc for Piper & Kokoro ONNX)
+# Stage 2: Minimal, Hardened Debian 13 (trixie) Slim Runtime Image (glibc for Kokoro ONNX)
 FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runner
 
 WORKDIR /app
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 ENV NODE_ENV=production
 ENV PORT=4000
 ENV ACME_HTTP_PORT=8080
 ENV DATA_DIR=/app/backend/data
 ENV UPLOADS_DIR=/app/backend/uploads
 
-# Install runtime dependencies for local offline TTS (Piper/Kokoro/eSpeak-NG), audio transcoding, TLS CAs, capability tools, and healthcheck,
+# Install runtime dependencies for local offline TTS (Kokoro ONNX / eSpeak-NG), audio transcoding, TLS CAs, capability tools, and healthcheck,
 # and remove bundled npm/npx CLI to minimize attack surface
 RUN apt-get update && \
     apt-get upgrade -y && \
@@ -68,7 +69,6 @@ RUN mkdir -p /app/backend/data \
              /app/backend/data/branding \
              /app/backend/data/tls \
              /app/backend/data/tts-kokoro \
-             /app/backend/data/piper \
              /app/backend/uploads && \
     chown -R node:node /app/backend/data /app/backend/uploads
 

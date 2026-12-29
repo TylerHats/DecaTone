@@ -113,7 +113,7 @@ export const AdminDashboardPage: React.FC = () => {
 
   // System Voice & Local Neural TTS
   const [ttsStatus, setTtsStatus] = useState<any>(null);
-  const [ttsEngine, setTtsEngine] = useState<string>('piper');
+  const [ttsEngine, setTtsEngine] = useState<string>('kokoro');
   const [ttsVoice, setTtsVoice] = useState<string>('en_US-lessac-medium');
   const [savingTts, setSavingTts] = useState(false);
   const [downloadingTts, setDownloadingTts] = useState(false);
@@ -1376,10 +1376,6 @@ export const AdminDashboardPage: React.FC = () => {
   ) && ttsStatus.voices.length > 0
     ? ttsStatus.voices
     : [
-        { id: 'en_US-lessac-medium', label: 'Lessac — US Female Central Office Operator', engine: 'piper' },
-        { id: 'en_US-amy-medium', label: 'Amy — US Female Clear Modern', engine: 'piper' },
-        { id: 'en_US-ryan-medium', label: 'Ryan — US Male Broadcast Announcer', engine: 'piper' },
-        { id: 'en_GB-alba-medium', label: 'Alba — UK GPO Female Operator', engine: 'piper' },
         { id: 'kokoro_af_heart', label: 'Heart — US Female Natural Warm', engine: 'kokoro' },
         { id: 'kokoro_af_bella', label: 'Bella — US Female Expressive Operator', engine: 'kokoro' },
         { id: 'espeak_en_us_m', label: 'Local eSpeak-NG US Male', engine: 'espeak' }
@@ -2593,15 +2589,12 @@ export const AdminDashboardPage: React.FC = () => {
                     if (match) setTtsVoice(match.id);
                   }}
                 >
-                  <option value="piper">Piper Neural ONNX (~65 MB, Lightweight &amp; Fast — Default)</option>
-                  <option value="kokoro">Kokoro-82M Neural ONNX (~86 MB, Ultra-Natural Studio Voice)</option>
+                  <option value="kokoro">Kokoro-82M Neural ONNX (~86 MB, Ultra-Natural Studio Voice — Default)</option>
                   <option value="espeak">eSpeak-NG (0 MB Built-In Retro Formant Synth)</option>
                 </select>
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', display: 'block', marginTop: '0.35rem' }}>
                   {ttsEngine === 'kokoro'
                     ? 'On-demand q8 ONNX weights auto-unload from RAM after 10 min idle.'
-                    : ttsEngine === 'piper'
-                    ? 'Recommended for Raspberry Pi & low-RAM Docker hosts.'
                     : 'Zero download instant fallback synth.'}
                 </span>
               </div>

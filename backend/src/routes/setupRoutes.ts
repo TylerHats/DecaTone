@@ -82,7 +82,7 @@ router.get('/tts/status', async (_req: Request, res: Response) => {
   }
 });
 
-// OOBE Pre-Setup On-Demand Model Download (Piper or Kokoro)
+// OOBE Pre-Setup On-Demand Model Download (Kokoro Neural ONNX)
 router.post('/tts/download', setupTtsLimiter, async (req: Request, res: Response) => {
   try {
     if (await isSystemInitialized()) {
@@ -106,7 +106,7 @@ router.post('/tts/preview', setupTtsLimiter, async (req: Request, res: Response)
     const rawVoice = req.body?.voiceId ? String(req.body.voiceId).trim() : undefined;
     const rawEngine = req.body?.engine ? String(req.body.engine).trim().toLowerCase() : undefined;
     const overrideEngine =
-      rawEngine && ['piper', 'kokoro', 'espeak', 'procedural'].includes(rawEngine)
+      rawEngine && ['kokoro', 'espeak', 'procedural'].includes(rawEngine)
         ? (rawEngine as TtsEngineType)
         : undefined;
 
